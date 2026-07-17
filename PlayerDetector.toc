@@ -1,0 +1,22 @@
+## Interface: 11506
+## Title: Player Detector
+## Notes: Detects enemy players, tracks kills/ganks, highlights nameplates, and calculates threat scores.
+## Author: Oldkingcone
+## Version: 4.1.0
+## SavedVariables: PlayerDetectorDB
+## OptionalDeps: LibStub
+
+Core.lua
+Helpers.lua
+Utils.lua
+SpecCodex.lua
+Highlight.lua
+Tooltip.lua
+Inspect_Simple.lua
+Combat.lua
+Detection.lua
+Toxic.lua
+PvP.lua
+MapMarkers.lua
+KillNotification.lua
+Commands.lua
