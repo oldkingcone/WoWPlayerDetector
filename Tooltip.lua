@@ -6,28 +6,46 @@
 local PD = _G.PlayerDetector
 if not PD then error("PlayerDetector core not loaded before Tooltip.lua!") end
 
+local UnitIsPlayer = PD.UnitIsPlayer
+local IsSecretValue = issecretvalue
+
+local function FormatSetBreakdown(sets)
+    if not sets then return nil end
+
+    local entries = {}
+    for setName, count in pairs(sets) do
+        local numericCount = tonumber(count)
+        if numericCount and numericCount > 0 then
+            table.insert(entries, tostring(setName) .. " x" .. numericCount)
+        end
+    end
+    table.sort(entries)
+
+    return #entries > 0 and table.concat(entries, ", ") or nil
+end
+
 ----------------------------------------------------------------------
 -- Hook GameTooltip to show player info
 ----------------------------------------------------------------------
 local function OnTooltipSetUnit(tooltip)
     local _, unit = tooltip:GetUnit()
-    if not unit or not UnitIsPlayer(unit) then return end
+    if not unit or (IsSecretValue and IsSecretValue(unit)) or not UnitIsPlayer or not UnitIsPlayer(unit) then return end
 
     local name = UnitName(unit)
     local guid = UnitGUID(unit)
-    if not name then return end
+    if not name or (IsSecretValue and (IsSecretValue(name) or IsSecretValue(guid))) then return end
 
     -- Check if friendly player
     if PD.IsFriendlyPlayer(unit) then
-        local friendly = (guid and PD.playersByGUID and PD.playersByGUID[guid]) or PD.friendlyPlayers[name]
+        local friendly = PD.GetPlayerData(guid) or PD.GetPlayerData(name)
         if friendly and friendly.spec then
             local classColor = PD.GetClassColor(friendly.class or "UNKNOWN")
             tooltip:AddLine(classColor .. "Spec: " .. friendly.spec .. "|r", 1, 1, 1)
-            PD.Debug("Tooltip: Showing spec for " .. name .. " - " .. friendly.spec)
+            if PD.debugMode then PD.Debug("Tooltip: Showing spec for " .. name .. " - " .. friendly.spec) end
         end
     elseif PD.IsEnemyPlayer(unit) then
         -- Enemy player
-        local enemy = (guid and PD.playersByGUID and PD.playersByGUID[guid]) or PD.recentEnemies[name]
+        local enemy = PD.GetPlayerData(guid) or PD.GetPlayerData(name)
         if enemy then
             if enemy.spec then
                 local classColor = PD.GetClassColor(enemy.class or "UNKNOWN")
@@ -48,7 +66,7 @@ local function OnTooltipSetUnit(tooltip)
                 local normGuid = (PD.NormalizePlayerGUID and PD.NormalizePlayerGUID(guid)) or guid
                 local toxic = (normGuid and PD.db.toxicPlayers[normGuid]) or PD.db.toxicPlayers[name]
                 if toxic and toxic.count and toxic.count > 0 then
-                    tooltip:AddLine("|cffFF0000💀 GRIEFER|r |cffFF4444(" .. toxic.count .. " incidents)|r", 1, 1, 1)
+                    tooltip:AddLine("|cffFF0000GRIEFER|r |cffFF4444(" .. toxic.count .. " incidents)|r", 1, 1, 1)
                     if toxic.incidents and #toxic.incidents > 0 then
                         local lastIncident = toxic.incidents[#toxic.incidents]
                         if lastIncident then
@@ -98,7 +116,24 @@ local function OnTooltipSetUnit(tooltip)
 
                     -- Show gear type breakdown
                     local gearTypeStr = gear.gearType or "Mixed"
-                    tooltip:AddLine(ilvlColor .. "Avg iLvl: " .. gear.avgIlvl .. "|r |cffFFD700[" .. gearTypeStr .. "]|r", 1, 1, 1)
+                    tooltip:AddLine(ilvlColor .. "Avg equipped iLvl: " .. gear.avgIlvl .. "|r |cffFFD700[" .. gearTypeStr .. "]|r", 1, 1, 1)
+
+                    if gear.gearBias and gear.gearBias ~= "Mixed" then
+                        tooltip:AddLine("|cffccccccLoadout: " .. gear.gearBias .. "|r", 0.8, 0.8, 0.8)
+                    end
+
+                    local tierSets = FormatSetBreakdown(gear.detectedTiers)
+                    if tierSets then
+                        local tierCount = tonumber(gear.tierGearCount) or 0
+                        tooltip:AddLine("|cffa335eeTier sets:|r " .. tierSets .. " |cff888888(" .. tierCount .. " pieces)|r", 1, 1, 1)
+                    end
+
+                    local pvpSets = FormatSetBreakdown(gear.pvpSeasons)
+                    if pvpSets then
+                        local pvpCount = tonumber(gear.pvpGearCount) or 0
+                        local pvpPercent = tonumber(gear.pvpGearPercentage) or 0
+                        tooltip:AddLine("|cff00ccffPvP sets:|r " .. pvpSets .. " |cff888888(" .. pvpCount .. " pieces, " .. pvpPercent .. "%)|r", 1, 1, 1)
+                    end
 
                     -- Show quality breakdown
                     if gear.qualityCounts then
@@ -140,10 +175,13 @@ end
 function PD.InitTooltipHooks()
     if PD.tooltipHooked then return end
 
-    -- Hook GameTooltip
-    if GameTooltip then
-        GameTooltip:HookScript("OnTooltipSetUnit", OnTooltipSetUnit)
+    if TooltipDataProcessor and TooltipDataProcessor.AddTooltipPostCall
+        and Enum and Enum.TooltipDataType and Enum.TooltipDataType.Unit then
+        TooltipDataProcessor.AddTooltipPostCall(Enum.TooltipDataType.Unit, OnTooltipSetUnit)
         PD.tooltipHooked = true
         PD.Debug("Tooltip hooks initialized")
     end
 end
+
+-- v4.3.7: load marker (last line; missing in /pd selftest = this file stopped with an error)
+do local pd = _G.PlayerDetector; if pd and pd.MarkFileLoaded then pd.MarkFileLoaded("Tooltip.lua") end end

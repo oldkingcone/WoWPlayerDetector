@@ -57,14 +57,14 @@ function PD.AnnounceTarget(name, class, spec, role, isHealer, priority)
     local now = time()
     local guid = PD.guidByName[name]
     if not guid then
-        PD.Debug("AnnounceTarget: no GUID for " .. name)
+        if PD.debugMode then PD.Debug("AnnounceTarget: no GUID for " .. name) end
         return
     end
 
     -- Check if already eliminated
     local callout = PD.pvpCallouts[guid]
     if callout and callout.eliminated then
-        PD.Debug("AnnounceTarget: " .. name .. " already eliminated")
+        if PD.debugMode then PD.Debug("AnnounceTarget: " .. name .. " already eliminated") end
         return  -- Don't announce eliminated targets
     end
 
@@ -97,9 +97,9 @@ function PD.AnnounceTarget(name, class, spec, role, isHealer, priority)
     -- Send to /say (protected - may fail in combat or if player hasn't spoken)
     local sayOk, sayErr = pcall(SendChatMessage, msg, "SAY")
     if not sayOk then
-        PD.Debug("Failed to send SAY: " .. tostring(sayErr))
+        if PD.debugMode then PD.Debug("Failed to send SAY: " .. tostring(sayErr)) end
     else
-        PD.Debug("Sent to /say: " .. msg)
+        if PD.debugMode then PD.Debug("Sent to /say: " .. msg) end
     end
 
     -- Send to /bg if in battleground
@@ -108,10 +108,10 @@ function PD.AnnounceTarget(name, class, spec, role, isHealer, priority)
         if now - PD.lastBGCallout >= bgThrottle then
             local bgOk, bgErr = pcall(SendChatMessage, msg, "INSTANCE_CHAT")
             if not bgOk then
-                PD.Debug("Failed to send INSTANCE_CHAT: " .. tostring(bgErr))
+                if PD.debugMode then PD.Debug("Failed to send INSTANCE_CHAT: " .. tostring(bgErr)) end
             else
                 PD.lastBGCallout = now
-                PD.Debug("Sent to BG chat: " .. msg)
+                if PD.debugMode then PD.Debug("Sent to BG chat: " .. msg) end
             end
         else
             PD.Debug(string.format("BG chat on cooldown (%.1fs left)", bgThrottle - (now - PD.lastBGCallout)))
@@ -136,7 +136,7 @@ function PD.AnnounceTarget(name, class, spec, role, isHealer, priority)
     -- Visual feedback
     local classColor = PD.GetClassColor(class or "UNKNOWN")
     PD.Print(PD.ColorText("PVP CALLOUT: ", 1, 0.5, 0) .. classColor .. name .. "|r" .. (spec and " [" .. spec .. "]" or ""))
-    PD.Debug("Announced " .. (isHealer and "HEALER" or "target") .. ": " .. name .. " (class=" .. tostring(class) .. " spec=" .. tostring(spec) .. ")")
+    if PD.debugMode then PD.Debug("Announced " .. (isHealer and "HEALER" or "target") .. ": " .. name .. " (class=" .. tostring(class) .. " spec=" .. tostring(spec) .. ")") end
 end
 
 
@@ -209,6 +209,8 @@ end
 ----------------------------------------------------------------------
 -- Auto-callout healers and high priority targets
 ----------------------------------------------------------------------
+local CALLOUT_TOKENS = {}
+for i = 1, 40 do CALLOUT_TOKENS[i] = "nameplate" .. i end
 function PD.AutoCalloutTargets()
     -- Only in PvP environments
     if not PD.IsInPvPInstance() and not PD.IsInDangerZone() then
@@ -216,25 +218,29 @@ function PD.AutoCalloutTargets()
         return
     end
 
-    PD.Debug("AutoCalloutTargets: Scanning for healers...")
+    if PD.debugMode then PD.Debug("AutoCalloutTargets: Scanning for healers...") end
 
     local healerCount = 0
 
     -- Scan nameplates directly (only announce visible enemies)
+    -- v4.4.1: precomputed tokens; secret-safe identity (a secret name/GUID
+    -- must never become a table key); debug strings only in debug mode.
+    local tokens = PD.PLATE_TOKENS or CALLOUT_TOKENS
     for i = 1, 40 do
-        local unit = "nameplate" .. i
-        if UnitExists(unit) and UnitIsPlayer(unit) and PD.IsEnemyPlayer(unit) then
-            local name = UnitName(unit)
-            local enemy = PD.recentEnemies[name]
+        local unit = tokens[i]
+        if UnitExists(unit) and PD.SafeUnitBool and PD.SafeUnitBool(UnitIsPlayer, unit) and PD.IsEnemyPlayer(unit) then
+            local name = PD.SafeUnitName and PD.SafeUnitName(unit)
+            local guid = PD.SafeUnitGUID and PD.SafeUnitGUID(unit)
+            local enemy = (guid and PD.GetPlayerData(guid)) or (name and PD.GetPlayerData(name))
 
             if enemy and enemy.guid and enemy.class and enemy.spec then
-                PD.Debug(string.format("  Checking nameplate %s: class=%s, spec=%s",
-                    name, tostring(enemy.class), tostring(enemy.spec)))
+                if PD.debugMode then PD.Debug(string.format("  Checking nameplate %s: class=%s, spec=%s",
+                    tostring(name), tostring(enemy.class), tostring(enemy.spec))) end
 
                 -- Check if healer (ONLY with confirmed spec)
                 local isHealer = PD.IsHealer(enemy.class, enemy.spec)
-                PD.Debug(string.format("    IsHealer check: %s:%s = %s",
-                    enemy.class, enemy.spec, tostring(isHealer)))
+                if PD.debugMode then PD.Debug(string.format("    IsHealer check: %s:%s = %s",
+                    enemy.class, enemy.spec, tostring(isHealer))) end
 
                 -- Get priority score
                 local priority = 5
@@ -245,14 +251,14 @@ function PD.AutoCalloutTargets()
                 -- Call out ONLY healers with visible nameplates
                 if isHealer then
                     healerCount = healerCount + 1
-                    PD.Debug("  HEALER FOUND ON NAMEPLATE: " .. name)
+                    if PD.debugMode then PD.Debug("  HEALER FOUND ON NAMEPLATE: " .. name) end
                     PD.AnnounceTarget(name, enemy.class, enemy.spec, enemy.role, true, priority)
                 end
             end
         end
     end
 
-    PD.Debug(string.format("AutoCalloutTargets: Found %d healers on nameplates", healerCount))
+    if PD.debugMode then PD.Debug(string.format("AutoCalloutTargets: Found %d healers on nameplates", healerCount)) end
 end
 
 ----------------------------------------------------------------------
@@ -267,7 +273,11 @@ function PD.OnCombatLog()
     end
 
     -- Check for unit deaths
-    local _, event, _, sourceGUID, sourceName, _, _, destGUID, destName = CombatLogGetCurrentEventInfo()
+    -- CombatLogGetCurrentEventInfo is absent on Forever; UNIT_DIED eliminations are
+    -- handled by ForeverAttribution.lua instead.
+    local combatLogFunc = rawget(_G, "CombatLogGetCurrentEventInfo")
+    if not combatLogFunc then return end
+    local _, event, _, sourceGUID, sourceName, _, _, destGUID, destName = combatLogFunc()
 
     if event == "UNIT_DIED" and destGUID and destName then
         -- Check if it's a player
@@ -289,11 +299,14 @@ end
 ----------------------------------------------------------------------
 -- Start auto-callout ticker
 ----------------------------------------------------------------------
+function PD.PvPCalloutTick()
+    if PD.live and (PD.live.plateCount or 0) <= 0 then return PD.DRIVER_SLEEP end
+    PD.AutoCalloutTargets()
+end
 function PD.InitPvPCallouts()
     if not PD.pvpCalloutTicker then
-        PD.pvpCalloutTicker = C_Timer.NewTicker(2, function()
-            PD.AutoCalloutTargets()
-        end)
+        -- v4.4.1: shared-driver job; sleeps with no nameplates (a new plate wakes it)
+        PD.pvpCalloutTicker = PD.DriverEvery("pvp callouts", 2, PD.PvPCalloutTick)
         PD.Print("PvP module initialized - Auto-callouts enabled")
         PD.Debug("PvP ticker started (2s interval)")
     end
@@ -308,3 +321,6 @@ C_Timer.After(2, function()
         end
     end
 end)
+
+-- v4.3.7: load marker (last line; missing in /pd selftest = this file stopped with an error)
+do local pd = _G.PlayerDetector; if pd and pd.MarkFileLoaded then pd.MarkFileLoaded("PvP.lua") end end

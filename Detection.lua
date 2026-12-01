@@ -4,15 +4,18 @@
 ----------------------------------------------------------------------
 
 local PD = _G.PlayerDetector
+if not PD then error("PlayerDetector core not loaded before Detection.lua!") end
+
 local STEALTH_CAPABLE_CLASSES = {
     ROGUE = true,
     DRUID = true,
 }
+
 local function MatchKeyword(value, keywords)
     if not value or not keywords then return false end
-    local lower = string.lower(tostring(value))
+    local lower = string.lower(value)
     for _, keyword in ipairs(keywords) do
-        if string.find(lower, string.lower(tostring(keyword)), 1, true) then
+        if string.find(lower, keyword, 1, true) then
             return true
         end
     end
@@ -21,12 +24,13 @@ end
 
 local function NormalizeMobName(name)
     if not name then return nil end
-    local normalized = tostring(name)
-    normalized = normalized:gsub("%s*%b()", "")
-    normalized = normalized:gsub("%s+", " ")
-    normalized = normalized:gsub("^%s+", ""):gsub("%s+$", "")
-    if normalized == "" then return nil end
-    return normalized
+    local n = tostring(name)
+    -- Support list entries that include source disambiguation like "(guard)".
+    n = n:gsub("%s*%b()", "")
+    n = n:gsub("%s+", " ")
+    n = n:gsub("^%s+", ""):gsub("%s+$", "")
+    if n == "" then return nil end
+    return n
 end
 
 local STEALTH_DETECTOR_FUZZY_PREFIXES = {
@@ -34,19 +38,23 @@ local STEALTH_DETECTOR_FUZZY_PREFIXES = {
     "thief catcher ",
 }
 
-local function MatchFuzzyPrefix(name)
+local function MatchesStealthDetectorFuzzyName(name)
     local normalized = NormalizeMobName(name)
     if not normalized then return false end
+
     local lower = string.lower(normalized)
     for _, prefix in ipairs(STEALTH_DETECTOR_FUZZY_PREFIXES) do
         if string.find(lower, prefix, 1, true) == 1 then
             return true
         end
     end
+
     return false
 end
 
 local function GetStealthDetectorReason(unit, name)
+    if not name then return nil end
+
     if name and PD.STEALTH_DETECTOR_MOB_NAMES and PD.STEALTH_DETECTOR_MOB_NAMES[name] then
         return "guard-profile"
     end
@@ -56,7 +64,7 @@ local function GetStealthDetectorReason(unit, name)
         return "guard-profile"
     end
 
-    if MatchFuzzyPrefix(name) then
+    if MatchesStealthDetectorFuzzyName(name) then
         return "name-fuzzy-prefix"
     end
 
@@ -87,6 +95,7 @@ local function BuildStealthDetectorScanUnits()
 end
 
 local function ReadUnitPosition(unit)
+    if not UnitPosition then return nil, nil, nil end
     local mapID, x, y = UnitPosition(unit)
     if not mapID or not x or not y then return nil, nil, nil end
     return mapID, x, y
@@ -99,15 +108,16 @@ end
 local function IsTrapBaitCandidate(level)
     local enemyLevel = tonumber(level)
     if not enemyLevel or enemyLevel <= 0 then return false end
+
     local playerLevel = UnitLevel and UnitLevel("player") or 0
     local levelDiff = (playerLevel > 0) and (playerLevel - enemyLevel) or 0
     local maxLevel = PD.TRAP_BAIT_MAX_LEVEL or 45
     local minDiff = PD.TRAP_BAIT_LEVEL_DIFF or 10
+
     return enemyLevel <= maxLevel and levelDiff >= minDiff
 end
 
 local function UpdateTrapBaitWatch(unit, name, guid, level)
-    local now = time()
     if not guid or not name then return end
     if not ((PD.IsInAllianceTerritory and PD.IsInAllianceTerritory()) or (PD.IsInAllianceCapital and PD.IsInAllianceCapital())) then
         if PD.trapBaitWatch then
@@ -115,6 +125,7 @@ local function UpdateTrapBaitWatch(unit, name, guid, level)
         end
         return
     end
+
     if not IsTrapBaitCandidate(level) then
         if PD.trapBaitWatch then
             PD.trapBaitWatch[guid] = nil
@@ -123,14 +134,17 @@ local function UpdateTrapBaitWatch(unit, name, guid, level)
     end
 
     local mapID, x, y = ReadUnitPosition(unit)
+    if not mapID or not x or not y then return end
+
     PD.trapBaitWatch = PD.trapBaitWatch or {}
     PD.trapBaitAlertThrottle = PD.trapBaitAlertThrottle or {}
 
+    local now = time()
     local watch = PD.trapBaitWatch[guid]
     local flagged = IsPvpFlaggedUnit(unit)
+    local moveEpsilon = PD.TRAP_BAIT_MOVE_EPSILON or 1.5
     local stationarySeconds = PD.TRAP_BAIT_STATIONARY_SECONDS or 6
     local alertCooldown = PD.TRAP_BAIT_ALERT_COOLDOWN or 60
-    local moveEpsilon = PD.TRAP_BAIT_MOVE_EPSILON or 1.5
 
     if not watch then
         watch = {
@@ -147,13 +161,14 @@ local function UpdateTrapBaitWatch(unit, name, guid, level)
     end
 
     local moved = false
-    if watch.anchorMapID and mapID == watch.anchorMapID and watch.anchorX and watch.anchorY and x and y then
+    if watch.anchorMapID and mapID == watch.anchorMapID and watch.anchorX and watch.anchorY then
         local dx = x - watch.anchorX
         local dy = y - watch.anchorY
         moved = ((dx * dx + dy * dy) ^ 0.5) > moveEpsilon
     end
 
     if flagged and not watch.wasFlagged then
+        watch.flaggedSince = now
         watch.anchorMapID = mapID
         watch.anchorX = x
         watch.anchorY = y
@@ -165,6 +180,7 @@ local function UpdateTrapBaitWatch(unit, name, guid, level)
     elseif flagged and moved then
         watch.flaggedSince = now
         watch.anchorMapID = mapID
+        watch.anchorX = x
         watch.anchorY = y
     end
 
@@ -188,7 +204,9 @@ local function UpdateTrapBaitWatch(unit, name, guid, level)
                 PD.Print(title .. " " .. subtitle)
             end
 
-            if PD.PlayThreatAlertSound then
+            if PD.PlayAlertSound then
+                PD.PlayAlertSound("trap", guid, alertCooldown, "Master")
+            elseif PD.PlayThreatAlertSound then
                 PD.PlayThreatAlertSound("trap", guid, alertCooldown)
             end
         end
@@ -244,7 +262,9 @@ function PD.ScanForStealthDetectorMobs()
                         if (not last) or (now - last) >= 20 then
                             PD.stealthMobAlertThrottle[throttleKey] = now
                             PD.Print(PD.ColorText("STEALTH DETECTOR MOB:", 1, 0.8, 0.2) .. " " .. tostring(name) .. " [" .. tostring(reason) .. "]")
-                            if PD.PlayThreatAlertSound then
+                            if PD.PlayAlertSound then
+                                PD.PlayAlertSound("special", "mob:" .. tostring(throttleKey), 20, "Master")
+                            elseif PD.PlayThreatAlertSound then
                                 PD.PlayThreatAlertSound("special", "mob:" .. tostring(throttleKey), 20)
                             else
                                 PlaySound((SOUNDKIT and SOUNDKIT.ALARM_CLOCK_WARNING_2) or 12866)
@@ -265,7 +285,7 @@ function PD.ScanForStealthDetectorMobs()
                 else
                 local removed = false
                 for _, unit in ipairs(BuildStealthDetectorScanUnits()) do
-                    if UnitExists(unit) and UnitGUID(unit) == guid then
+                    if UnitExists(unit) and PD.SafeUnitGUID(unit) == guid then
                         if PD.HideStealthDetectorMobHighlight then
                             PD.HideStealthDetectorMobHighlight(unit)
                         end
@@ -297,6 +317,207 @@ end
 -- PAUSED in excluded zones (sanctuary/capitals)
 -- OPTIMIZED: Performance tracking, early exits, batch operations
 ----------------------------------------------------------------------
+-- v4.4.1: the per-plate scan is a module function run under pcall (no
+-- closure per plate per scan); results go to reused scratch arrays.
+local PLATE_UNITS, TARGET_OF = {}, {}
+for i = 1, 40 do
+    PLATE_UNITS[i] = "nameplate" .. i
+    TARGET_OF[PLATE_UNITS[i]] = "nameplate" .. i .. "target"
+end
+local SS = { enemies = 0, friendlies = 0, inRange = {}, hlUnit = {}, hlEnemy = {}, hlN = 0,
+             inName = {}, inUnit = {}, inFriendly = {}, inN = 0 }
+PD.scanScratch = SS
+local function AddHighlight(unit, isEnemy)
+    local n = SS.hlN + 1
+    SS.hlN = n
+    SS.hlUnit[n], SS.hlEnemy[n] = unit, isEnemy
+end
+local function AddInspect(name, unit, isFriendly)
+    local n = SS.inN + 1
+    SS.inN = n
+    SS.inName[n], SS.inUnit[n], SS.inFriendly[n] = name, unit, isFriendly
+end
+local function ScanPlate(i)
+        local unit = PLATE_UNITS[i]
+        -- Skip units whose identity is a secret value (restricted) instead of erroring on
+        -- inRange[nil] / secret table keys, which aborted the scan for every
+        -- remaining nameplate.
+        local scanName, scanRealm = nil, nil
+        local scanGuid = nil
+        if UnitExists(unit) and PD.SafeUnitBool and PD.SafeUnitBool(UnitIsPlayer, unit) then
+            scanName, scanRealm = UnitName(unit)
+            if issecretvalue and issecretvalue(scanName) then scanName = nil end
+            if issecretvalue and issecretvalue(scanRealm) then scanRealm = nil end
+            scanGuid = PD.GetCanonicalPlayerGUID(UnitGUID(unit))
+        end
+        if scanName and scanGuid then
+            local name = scanName
+            local guid = scanGuid
+            local _, class = UnitClass(unit)
+            local level = PD.DisplayLevel(unit)
+            local _, race = UnitRace(unit)
+
+            if PD.IsEnemyPlayer(unit) then
+                -- Enemy player
+                SS.enemies = SS.enemies + 1
+                SS.inRange[guid] = true
+
+                -- Smart detection: use cached data if we have better info
+                local cached = PD.GetPlayerData(guid)
+                if cached then
+                    -- Keep existing spec/data, just update what we can see
+                    class = class or cached.class
+                    level = level or cached.level
+                    race = race or cached.race
+                end
+
+                PD.RecordEnemy(name, guid, class, level, race, scanRealm)
+
+                -- Top-screen alert for known gankers (players with repeated kills on us).
+                local rec = PD.GetPvPRecordByGuidOrName and PD.GetPvPRecordByGuidOrName(guid, name)
+                if rec and (tonumber(rec.killedUs) or 0) >= 2 and PD.ShowTopAlert then
+                    PD.ShowTopAlert(
+                        "ganker:" .. tostring(guid),
+                        "KNOWN GANKER NEARBY",
+                        tostring(name) .. " has killed you " .. tostring(rec.killedUs or 0) .. " times",
+                        { 1, 0.45, 0.15 },
+                        25,
+                        3.2
+                    )
+                end
+                if rec and (tonumber(rec.killedUs) or 0) >= 2 and PD.PlayAlertSound then
+                    PD.PlayAlertSound("gank", guid, 25, "Master")
+                elseif rec and (tonumber(rec.killedUs) or 0) >= 2 and PD.PlayThreatAlertSound then
+                    PD.PlayThreatAlertSound("ganker", guid, 25)
+                end
+
+                -- Check if spec data is stale (7 days old)
+                local specIsStale = false
+                if cached and cached.spec and cached.spec ~= "Unknown" and cached.specDetectedAt then
+                    local daysSinceDetection = (time() - cached.specDetectedAt) / 86400
+                    if daysSinceDetection >= 7 then
+                        specIsStale = true
+                        if PD.debugMode then PD.Debug("Spec data is stale for " .. name .. " (" .. math.floor(daysSinceDetection) .. " days old)") end
+                    end
+                end
+
+                -- Try to detect spec from auras (if not known, unknown, or stale)
+                if PD.DetectSpecFromAura and (not cached or not cached.spec or cached.spec == "Unknown" or specIsStale) then
+                    pcall(PD.DetectSpecFromAura, unit, name, guid)
+                end
+
+                -- Check stealth state and alert if stealthing
+                if PD.CheckStealthState then
+                    PD.CheckStealthState(unit, name, guid)
+                end
+
+                -- Check for partial stealth detection
+                if PD.DetectPartialStealth then
+                    PD.DetectPartialStealth(unit, name, guid)
+                end
+
+                -- Forever permits inspections outside sanctuary/PvP instances.
+                if PD.QueueInspect then
+                    local gearIsStale = true
+                    if PD.IsGearDataStale then
+                        gearIsStale = PD.IsGearDataStale(name, guid)
+                    end
+                    local shouldQueue = (not cached or not cached.spec or cached.spec == "Unknown" or specIsStale or gearIsStale)
+                    if shouldQueue then
+                        AddInspect(name, unit, false)
+                    end
+                end
+
+                -- Batch highlight for performance
+                AddHighlight(unit, true)
+
+                -- Update nameplate text if spec is known
+                if cached and cached.spec then
+                    PD.UpdateNameplateText(unit, true)
+                end
+
+                -- Check if targeting us (enhanced with zone awareness)
+                if PD.SafeUnitBool(UnitExists, TARGET_OF[unit]) and PD.SafeUnitBool(UnitIsUnit, TARGET_OF[unit], "player") then   -- v4.4.0: secret-safe
+                    local zoneThreat = PD.GetZoneThreatLevel()
+                    PD.AlertTargeting(unit, name, class, level, race, zoneThreat)
+                end
+
+                -- Detect low-level PvP flag flips that may indicate trap/bait behavior.
+                UpdateTrapBaitWatch(unit, name, guid, level)
+
+                -- Alert if toxic player is nearby
+                if PD.AlertToxicPlayer then
+                    PD.AlertToxicPlayer(name, guid)
+                end
+            elseif PD.IsFriendlyPlayer(unit) then
+                -- Friendly player (same faction)
+                SS.friendlies = SS.friendlies + 1
+
+                -- Smart detection: use cached data
+                local cached = PD.GetPlayerData(guid)
+                if cached then
+                    class = class or cached.class
+                    level = level or cached.level
+                    race = race or cached.race
+                end
+
+                -- Record friendly player data
+                PD.RecordFriendly(name, guid, class, level, race)
+
+                -- Check if spec data is stale (7 days old)
+                local specIsStale = false
+                if cached and cached.spec and cached.spec ~= "Unknown" and cached.specDetectedAt then
+                    local daysSinceDetection = (time() - cached.specDetectedAt) / 86400
+                    if daysSinceDetection >= 7 then
+                        specIsStale = true
+                        if PD.debugMode then PD.Debug("Friendly spec data is stale for " .. name .. " (" .. math.floor(daysSinceDetection) .. " days old)") end
+                    end
+                end
+
+                -- Try to detect spec from auras (if not known, unknown, or stale)
+                if PD.DetectSpecFromAura and (not cached or not cached.spec or cached.spec == "Unknown" or specIsStale) then
+                    pcall(PD.DetectSpecFromAura, unit, name, guid)
+                end
+
+                -- Queue for inspection (friendlies everywhere when unknown/stale)
+                if PD.QueueInspect then
+                    local gearIsStale = true
+                    if PD.IsGearDataStale then
+                        gearIsStale = PD.IsGearDataStale(name, guid)
+                    end
+                    local shouldQueue = (not cached or not cached.spec or cached.spec == "Unknown" or specIsStale or gearIsStale)
+                    if shouldQueue then
+                        AddInspect(name, unit, true)
+                    end
+                end
+
+                -- Batch nameplate text updates
+                if cached and cached.spec then
+                    AddHighlight(unit, false)
+                end
+            end
+        elseif (scanName == nil or scanGuid == nil) and UnitExists(unit) and PD.SafeUnitBool and PD.SafeUnitBool(UnitIsPlayer, unit)
+            and PD.IsEnemyPlayer(unit) and not (PD.boxByUnit and PD.boxByUnit[unit] and PD.boxByUnit[unit]:IsShown()) then
+            -- v4.3.6: identity is secret -> still draw the (plain) box
+            AddHighlight(unit, true)
+        end
+end
+
+local function ScanTargetEnemy()
+    if PD.SafeUnitBool(UnitExists, "target") and PD.SafeUnitBool(UnitIsPlayer, "target") and PD.IsEnemyPlayer("target") then
+        local name = PD.SafeUnitName and PD.SafeUnitName("target")
+        local rawGuid = PD.SafeUnitGUID and PD.SafeUnitGUID("target")
+        if not name or not rawGuid then return end
+        local guid = PD.GetCanonicalPlayerGUID(rawGuid)
+        local _, class = UnitClass("target")
+        local level = PD.DisplayLevel("target")
+        local _, race = UnitRace("target")
+        if issecretvalue and issecretvalue(class) then class = nil end
+        if issecretvalue and issecretvalue(race) then race = nil end
+        PD.RecordEnemy(name, guid, class, level, race)
+    end
+end
+
 function PD.ScanForEnemies()
     -- Performance tracking
     local startTime = debugprofilestop()
@@ -316,187 +537,44 @@ function PD.ScanForEnemies()
         end
     end
 
-    local enemiesFound = 0
-    local friendliesFound = 0
-    local enemiesInRange = {}
-
-    -- Pre-allocate tables for batch operations
-    local unitsToHighlight = {}
-    local unitsToInspect = {}
-    local inSanctuary = PD.IsInSanctuaryZone()
-    local inPvP = PD.IsInPvPInstance() or PD.IsInDangerZone()
+    SS.enemies, SS.friendlies = 0, 0
+    for k in pairs(SS.inRange) do SS.inRange[k] = nil end
+    for k = SS.hlN, 1, -1 do SS.hlUnit[k] = nil; SS.hlEnemy[k] = nil end
+    for k = SS.inN, 1, -1 do SS.inName[k] = nil; SS.inUnit[k] = nil; SS.inFriendly[k] = nil end
+    SS.hlN, SS.inN = 0, 0
 
     -- Scan nameplates
+    -- v4.4.0: each plate is scanned under pcall: one secret/odd unit used to
+    -- throw and abort the whole scan (and the batch box pass after it).
     for i = 1, 40 do
-        local unit = "nameplate" .. i
-        if UnitExists(unit) and UnitIsPlayer(unit) then
-            local name = UnitName(unit)
-            local guid = UnitGUID(unit)
-            local _, class = UnitClass(unit)
-            local level = PD.DisplayLevel(unit)
-            local _, race = UnitRace(unit)
-
-            if PD.IsEnemyPlayer(unit) then
-                -- Enemy player
-                enemiesFound = enemiesFound + 1
-                enemiesInRange[name] = true
-
-                -- Smart detection: use cached data if we have better info
-                local cached = PD.recentEnemies[name]
-                if cached then
-                    -- Keep existing spec/data, just update what we can see
-                    class = class or cached.class
-                    level = level or cached.level
-                    race = race or cached.race
-                end
-
-                PD.RecordEnemy(name, guid, class, level, race)
-
-                -- Top-screen alert for known gankers (players with repeated kills on us).
-                local rec = PD.GetPvPRecordByGuidOrName and PD.GetPvPRecordByGuidOrName(guid, name)
-                if rec and (tonumber(rec.killedUs) or 0) >= 2 and PD.ShowTopAlert then
-                    PD.ShowTopAlert(
-                        "ganker:" .. tostring(guid),
-                        "KNOWN GANKER NEARBY",
-                        tostring(name) .. " has killed you " .. tostring(rec.killedUs or 0) .. " times",
-                        { 1, 0.45, 0.15 },
-                        25,
-                        3.2
-                    )
-                end
-                if rec and (tonumber(rec.killedUs) or 0) >= 2 and PD.PlayThreatAlertSound then
-                    PD.PlayThreatAlertSound("ganker", guid, 25)
-                end
-
-                -- Check if spec data is stale (7 days old)
-                local specIsStale = false
-                if cached and cached.spec and cached.spec ~= "Unknown" and cached.specDetectedAt then
-                    local daysSinceDetection = (time() - cached.specDetectedAt) / 86400
-                    if daysSinceDetection >= 7 then
-                        specIsStale = true
-                        PD.Debug("Spec data is stale for " .. name .. " (" .. math.floor(daysSinceDetection) .. " days old)")
-                    end
-                end
-
-                -- Try to detect spec from auras (if not known, unknown, or stale)
-                if PD.DetectSpecFromAura and (not cached or not cached.spec or cached.spec == "Unknown" or specIsStale) then
-                    PD.DetectSpecFromAura(unit, name, guid)
-                end
-
-                -- Check stealth state and alert if stealthing
-                if PD.CheckStealthState then
-                    PD.CheckStealthState(unit, name, guid)
-                end
-
-                -- Check for partial stealth detection
-                if PD.DetectPartialStealth then
-                    PD.DetectPartialStealth(unit, name, guid)
-                end
-
-                -- Queue for inspection in sanctuary zones OR PvP zones (if unknown, stale spec, or stale gear)
-                if (inSanctuary or inPvP) and PD.QueueInspect then
-                    local gearIsStale = true
-                    if PD.IsGearDataStale then
-                        gearIsStale = PD.IsGearDataStale(name, guid)
-                    end
-                    local shouldQueue = (not cached or not cached.spec or cached.spec == "Unknown" or specIsStale or gearIsStale)
-                    if shouldQueue then
-                        table.insert(unitsToInspect, {name = name, unit = unit, isFriendly = false})
-                    end
-                end
-
-                -- Batch highlight for performance
-                table.insert(unitsToHighlight, {unit = unit, isEnemy = true})
-
-                -- Update nameplate text if spec is known
-                if cached and cached.spec then
-                    PD.UpdateNameplateText(unit, true)
-                end
-
-                -- Check if targeting us (enhanced with zone awareness)
-                if UnitExists(unit .. "target") and UnitIsUnit(unit .. "target", "player") then
-                    local zoneThreat = PD.GetZoneThreatLevel()
-                    PD.AlertTargeting(unit, name, class, level, race, zoneThreat)
-                end
-
-                -- Detect low-level PvP flag flips that may indicate trap/bait behavior.
-                UpdateTrapBaitWatch(unit, name, guid, level)
-
-                -- Alert if toxic player is nearby
-                if PD.AlertToxicPlayer then
-                    PD.AlertToxicPlayer(name, guid)
-                end
-            elseif PD.IsFriendlyPlayer(unit) then
-                -- Friendly player (same faction)
-                friendliesFound = friendliesFound + 1
-
-                -- Smart detection: use cached data
-                local cached = PD.friendlyPlayers[name]
-                if cached then
-                    class = class or cached.class
-                    level = level or cached.level
-                    race = race or cached.race
-                end
-
-                -- Record friendly player data
-                PD.RecordFriendly(name, guid, class, level, race)
-
-                -- Check if spec data is stale (7 days old)
-                local specIsStale = false
-                if cached and cached.spec and cached.spec ~= "Unknown" and cached.specDetectedAt then
-                    local daysSinceDetection = (time() - cached.specDetectedAt) / 86400
-                    if daysSinceDetection >= 7 then
-                        specIsStale = true
-                        PD.Debug("Friendly spec data is stale for " .. name .. " (" .. math.floor(daysSinceDetection) .. " days old)")
-                    end
-                end
-
-                -- Try to detect spec from auras (if not known, unknown, or stale)
-                if PD.DetectSpecFromAura and (not cached or not cached.spec or cached.spec == "Unknown" or specIsStale) then
-                    PD.DetectSpecFromAura(unit, name, guid)
-                end
-
-                -- Queue for inspection (friendlies everywhere when unknown/stale)
-                if PD.QueueInspect then
-                    local gearIsStale = true
-                    if PD.IsGearDataStale then
-                        gearIsStale = PD.IsGearDataStale(name, guid)
-                    end
-                    local shouldQueue = (not cached or not cached.spec or cached.spec == "Unknown" or specIsStale or gearIsStale)
-                    if shouldQueue then
-                        table.insert(unitsToInspect, {name = name, unit = unit, isFriendly = true})
-                    end
-                end
-
-                -- Batch nameplate text updates
-                if cached and cached.spec then
-                    table.insert(unitsToHighlight, {unit = unit, isEnemy = false})
-                end
-            end
-        end
+      local okScan, errScan = pcall(ScanPlate, i)
+      if not okScan then
+          PD.scanErrors = (PD.scanErrors or 0) + 1
+          if PD.BoxDebugNote then PD.BoxDebugNote(PLATE_UNITS[i], "scan error: " .. tostring(errScan)) end
+      end
     end
 
     -- Mark enemies that went out of range
-    for name, data in pairs(PD.recentEnemies) do
-        if not enemiesInRange[name] then
-            data.inRange = false
-        else
-            data.inRange = true
+    for guid, data in pairs(PD.playersByGUID) do
+        if data.isEnemy then
+            data.inRange = SS.inRange[guid] == true
         end
     end
 
     -- OPTIMIZATION: Batch process highlights and inspections
-    for _, entry in ipairs(unitsToHighlight) do
-        if entry.isEnemy then
-            PD.ShowHighlight(entry.unit)
+    for k = 1, SS.hlN do
+        local unit = SS.hlUnit[k]
+        if SS.hlEnemy[k] then
+            local okH, errH = pcall(PD.ShowHighlight, unit)
+            if not okH and PD.BoxDebugNote then PD.BoxDebugNote(unit, "ShowHighlight error: " .. tostring(errH)) end
         else
-            PD.UpdateNameplateText(entry.unit, false)
+            PD.UpdateNameplateText(unit, false)
         end
     end
 
     -- OPTIMIZATION: Batch queue inspections (avoid repeated zone checks)
-    for _, entry in ipairs(unitsToInspect) do
-        PD.QueueInspect(entry.name, entry.unit, entry.isFriendly)
+    for k = 1, SS.inN do
+        PD.QueueInspect(SS.inName[k], SS.inUnit[k], SS.inFriendly[k])
     end
 
     -- Track stealth-detecting NPC patrols in Alliance capitals.
@@ -504,21 +582,15 @@ function PD.ScanForEnemies()
         PD.ScanForStealthDetectorMobs()
     end
 
+    local enemiesFound, friendliesFound = SS.enemies, SS.friendlies
     if PD.debugMode and (enemiesFound > 0 or friendliesFound > 0) then
         local totalTracked = 0
         for _ in pairs(PD.recentEnemies) do totalTracked = totalTracked + 1 end
-        PD.Debug("Scan: " .. enemiesFound .. " enemies visible, " .. friendliesFound .. " friendlies, " .. totalTracked .. " total tracked")
+        if PD.debugMode then PD.Debug("Scan: " .. enemiesFound .. " enemies visible, " .. friendliesFound .. " friendlies, " .. totalTracked .. " total tracked") end
     end
 
-    -- Check target
-    if UnitExists("target") and UnitIsPlayer("target") and PD.IsEnemyPlayer("target") then
-        local name = UnitName("target")
-        local guid = UnitGUID("target")
-        local _, class = UnitClass("target")
-        local level = PD.DisplayLevel("target")
-        local _, race = UnitRace("target")
-        PD.RecordEnemy(name, guid, class, level, race)
-    end
+    -- Check target (v4.4.0: secret-safe; identity may be secret)
+    pcall(ScanTargetEnemy)
 
     -- Performance tracking
     local scanTime = (debugprofilestop() - startTime) / 1000
@@ -526,7 +598,7 @@ function PD.ScanForEnemies()
     PD.perfStats.scanTime = PD.perfStats.scanTime + scanTime
 
     if PD.debugMode and scanTime > 0.010 then  -- Warn if scan takes > 10ms
-        PD.Debug(string.format("⚠ Slow scan detected: %.2fms", scanTime * 1000))
+        PD.Debug(string.format("Slow scan detected: %.2fms", scanTime * 1000))
     end
 end
 
@@ -534,7 +606,7 @@ end
 -- Alert when enemy targets us (ENHANCED with zone awareness)
 ----------------------------------------------------------------------
 function PD.AlertTargeting(unit, name, class, level, race, zoneThreat)
-    local guid = UnitGUID(unit)
+    local guid = PD.GetCanonicalPlayerGUID(UnitGUID(unit))
     if not guid then return end
 
     local now = time()
@@ -556,9 +628,9 @@ function PD.AlertTargeting(unit, name, class, level, race, zoneThreat)
     -- Enhanced message with zone context
     local alertPrefix = "!! TARGETED !!"
     if zoneThreat == 3 then
-        alertPrefix = "⚠⚠ TARGETED IN ENEMY TERRITORY ⚠⚠"
+        alertPrefix = "TARGETED IN ENEMY TERRITORY"
     elseif zoneThreat == 2 then
-        alertPrefix = "⚠ TARGETED (CONTESTED) ⚠"
+        alertPrefix = "TARGETED (CONTESTED)"
     end
 
     PD.Print(PD.ColorText(alertPrefix, 1, 0, 0) .. " by " .. info)
@@ -571,7 +643,7 @@ function PD.AlertTargeting(unit, name, class, level, race, zoneThreat)
 
     -- Show threat score
     if class and PD.GetThreatScore then
-        local enemy = PD.recentEnemies[name]
+        local enemy = PD.GetPlayerData(guid)
         local spec = enemy and enemy.spec or nil
         local enemyLevel = enemy and enemy.level or nil
         local score, label = PD.GetThreatScore(class, spec, name, enemyLevel)
@@ -584,7 +656,18 @@ function PD.AlertTargeting(unit, name, class, level, race, zoneThreat)
     local inAllianceZone = (PD.IsInAllianceTerritory and PD.IsInAllianceTerritory()) or (PD.IsInAllianceCapital and PD.IsInAllianceCapital())
     local soundKind = (isFlagged and inAllianceZone) and "targeted_alliance_pvp" or "targeted"
 
-    if PD.PlayThreatAlertSound then
+    if PD.PlayAlertSound then
+        PD.PlayAlertSound(soundKind, guid, 12, "Master")
+        if zoneThreat == 3 then
+            C_Timer.After(0.3, function()
+                if PD and PD.PlayAlertSound then
+                    PD.PlayAlertSound(soundKind, tostring(guid) .. ":burst", 1, "Master")
+                elseif PD and PD.PlayThreatAlertSound then
+                    PD.PlayThreatAlertSound(soundKind, tostring(guid) .. ":burst", 1)
+                end
+            end)
+        end
+    elseif PD.PlayThreatAlertSound then
         PD.PlayThreatAlertSound(soundKind, guid, 12)
         if zoneThreat == 3 then
             C_Timer.After(0.3, function()
@@ -605,15 +688,20 @@ end
 -- Check current target
 ----------------------------------------------------------------------
 function PD.CheckTarget()
-    if not UnitExists("target") then return end
-    if not UnitIsPlayer("target") then return end
+    -- v4.4.0: secret-safe (identity of a target can be secret in Forever)
+    if not PD.SafeUnitBool(UnitExists, "target") then return end
+    if not PD.SafeUnitBool(UnitIsPlayer, "target") then return end
     if not PD.IsEnemyPlayer("target") then return end
 
-    local name = UnitName("target")
-    local guid = UnitGUID("target")
+    local name = PD.SafeUnitName("target")
+    local rawGuid = PD.SafeUnitGUID("target")
+    if not name or not rawGuid then return end
+    local guid = PD.GetCanonicalPlayerGUID(rawGuid)
     local _, class = UnitClass("target")
     local level = PD.DisplayLevel("target")
     local _, race = UnitRace("target")
+    if issecretvalue and issecretvalue(class) then class = nil end
+    if issecretvalue and issecretvalue(race) then race = nil end
 
     PD.RecordEnemy(name, guid, class, level, race)
 
@@ -633,10 +721,13 @@ function PD.CheckTarget()
 
     -- Show threat score
     if class and PD.GetThreatScore then
-        local enemyData = name and PD.recentEnemies and PD.recentEnemies[name] or nil
+        local enemyData = PD.GetPlayerData(guid)
         local enemySpec = enemyData and enemyData.spec or nil
         local enemyLevel = enemyData and enemyData.level or level
         local score, label = PD.GetThreatScore(class, enemySpec, name, enemyLevel)
         PD.Print("Threat: " .. PD.ColorThreat(score, label))
     end
 end
+
+-- v4.3.7: load marker (last line; missing in /pd selftest = this file stopped with an error)
+do local pd = _G.PlayerDetector; if pd and pd.MarkFileLoaded then pd.MarkFileLoaded("Detection.lua") end end

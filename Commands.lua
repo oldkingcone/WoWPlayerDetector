@@ -1,4 +1,71 @@
+----------------------------------------------------------------------
+-- PlayerDetector v4.3 - Commands
+-- Slash commands
+----------------------------------------------------------------------
+
 local PD = _G.PlayerDetector
+
+local SOUND_GROUP_LABELS = {
+    detected = "enemy player detected",
+    kill = "player kill",
+    death = "player death",
+    gank = "player ganked/camped",
+    targeted = "enemy targeting you",
+    threat = "incoming threat/ranged",
+    special = "special/toxic/stealth",
+    trap = "trap or bait",
+    resurrect = "enemy resurrected",
+}
+
+-- v4.5.3: one sound system - status is the per-event choice of Sounds.lua
+local function PrintSoundStatus()
+    PD.Print("Alert sounds (per event; change them in /pd config sounds or /pd alerts set):")
+    for _, e in ipairs(PD.ALERT_EVENTS or {}) do
+        PD.Print(string.format("  %s = %s", e.key, PD.AlertChoiceLabel(PD.AlertSoundChoice(e.key))))
+    end
+end
+
+local function PrintTextureStatus()
+    local activeTheme = PD.GetConfiguredTextureTheme and PD.GetConfiguredTextureTheme() or "builtin"
+    PD.Print("Texture theme: " .. activeTheme)
+end
+
+local function PrintUnifiedThemeStatus()
+    local tex = PD.GetConfiguredTextureTheme and PD.GetConfiguredTextureTheme() or "builtin"
+    local snd = PD.GetConfiguredSoundTheme and PD.GetConfiguredSoundTheme("detected") or "builtin"
+    local tag = (tex == snd) and "cohesive" or "mixed"
+    PD.Print("Unified theme status: " .. tag .. " (texture=" .. tex .. ", sound=" .. snd .. ")")
+end
+
+local function PrintSelectableAssets()
+    local unifiedThemes = PD.GetAvailableUnifiedThemes and PD.GetAvailableUnifiedThemes() or { "builtin" }
+
+    PD.Print("Selectable assets:")
+    PD.Print("  Top-level themes: " .. table.concat(unifiedThemes, ", "))
+    PD.Print("Use /pd assets <theme> to set both texture and sound themes")
+    PD.Print("Use /pd texture <theme> or /pd sound <theme> for one-side overrides")
+end
+
+local function PrintSoundHelp()
+    PD.Print("Sound controls:")
+    PD.Print("  /pd assets builtin              - Built-in WoW textures and sounds only")
+    PD.Print("  /pd assets custom               - Addon textures + default custom sound theme")
+    PD.Print("  /pd assets custom <theme>       - Set both texture/sound themes together")
+    PD.Print("  /pd texture builtin             - Built-in textures")
+    PD.Print("  /pd texture <theme>             - Example: /pd texture ominous")
+    PD.Print("  /pd texture list                - List texture themes")
+    PD.Print("  /pd theme <name>                - Set both texture and sound themes")
+    PD.Print("  /pd theme list                  - List shared sound+texture themes")
+    PD.Print("  /pd theme status                - Show cohesive/mixed theme status")
+    PD.Print("  /pd sound status                - Show the sound of every alert")
+    PD.Print("  /pd sound list                  - List classic packs and alert groups")
+    PD.Print("  /pd sound builtin               - Reset every alert to the PlayerDetector default")
+    PD.Print("  /pd sound <pack>                - Use a Classic PD pack for all alerts (e.g. sirens)")
+    PD.Print("  /pd sound set <group> <pack>    - Classic pack for one alert group")
+    PD.Print("  /pd sound clear <group>         - Reset one alert group to the default")
+    PD.Print("  /pd sound test <group>          - Preview one alert group")
+    PD.Print("  /pd config sounds               - Pick any sound for any alert")
+end
 
 SLASH_PLAYERDETECTOR1 = "/pd"
 SlashCmdList["PLAYERDETECTOR"] = function(msg)
@@ -10,7 +77,35 @@ SlashCmdList["PLAYERDETECTOR"] = function(msg)
     local cmd = args[1] or "help"
     local subcmd = args[2] or ""
 
-    if cmd == "list" then
+    -- Enhancement modules (Rivals.lua, KOS.lua, StatsWindow.lua, OptionsPanel.lua)
+    -- register their commands here; they get the lower-cased args plus the raw text
+    -- so player names and notes keep their case.
+    local extra = PD.ExtraCommands and PD.ExtraCommands[cmd]
+    if extra then
+        local ok, err = pcall(extra, args, msg)
+        if not ok then
+            PD.Print("|cffff4444Command error:|r " .. tostring(err))
+        end
+        return
+    end
+
+    if cmd == "debug" then
+        if args[2] == "boxes" and PD.BoxDebugCommand then
+            PD.BoxDebugCommand(args)
+        elseif args[2] == "pins" and PD.MapPinsDebugReport then
+            PD.MapPinsDebugReport()
+        elseif args[2] == "on" then
+            PD.debugMode = true
+            PD.Print("Debug mode " .. PD.ColorText("ENABLED", 0, 1, 0))
+        elseif args[2] == "off" then
+            PD.debugMode = false
+            PD.Print("Debug mode " .. PD.ColorText("DISABLED", 1, 0, 0))
+        else
+            PD.Print("Debug mode: " .. (PD.debugMode and "ON" or "OFF"))
+            PD.Print("Usage: /pd debug on|off | /pd debug boxes [off] | /pd debug pins")
+        end
+
+    elseif cmd == "list" then
         local count = 0
         for name, data in pairs(PD.recentEnemies) do
             count = count + 1
@@ -29,6 +124,7 @@ SlashCmdList["PLAYERDETECTOR"] = function(msg)
                 info = info .. " " .. PD.ColorText("[out of range]", 0.5, 0.5, 0.5)
             end
 
+            -- Show PvP record if exists
             local rec = PD.GetPvPRecordByGuidOrName and PD.GetPvPRecordByGuidOrName(data.guid, name)
             if rec then
                 info = info .. " (K:" .. rec.weKilled .. " D:" .. rec.killedUs .. ")"
@@ -36,6 +132,46 @@ SlashCmdList["PLAYERDETECTOR"] = function(msg)
 
             PD.Print("  " .. info)
         end
+
+    elseif cmd == "debugui" then
+        -- Dump nameplate highlight state for current target
+        if not UnitExists("target") then
+            PD.Print(PD.ColorText("Error: No target selected", 1, 0, 0))
+            return
+        end
+        local name = UnitName("target")
+        local guid = UnitGUID("target")
+        local nameplate = C_NamePlate.GetNamePlateForUnit("target")
+        if not nameplate then
+            PD.Print(PD.ColorText("Error: Target nameplate not active", 1, 0.5, 0))
+            return
+        end
+        local frame = PD.highlightFrames[nameplate]
+        if not frame then
+            PD.Print(PD.ColorText("Error: No highlight frame for target", 1, 0.5, 0))
+            return
+        end
+        PD.Print("--- UI Debug: " .. name .. " ---")
+        PD.Print("GUID: " .. (guid or "nil"))
+        PD.Print("Frame: Shown=" .. (frame:IsShown() and "YES" or "NO") .. " Strata=" .. (frame:GetFrameStrata()) .. " Level=" .. (frame:GetFrameLevel()))
+        PD.Print("FrameSize: " .. (frame:GetWidth()) .. "x" .. (frame:GetHeight()))
+        PD.Print("InfoBox ref: " .. (frame._infoBox and "OK" or "MISSING"))
+        if frame._infoBox then
+            PD.Print("InfoBox: Shown=" .. (frame._infoBox:IsShown() and "YES" or "NO") .. " W=" .. (frame._infoBox:GetWidth()) .. " H=" .. (frame._infoBox:GetHeight()))
+            PD.Print("iLvlText val: " .. (frame._ilvlText and frame._ilvlText:GetText() or "nil"))
+            PD.Print("QualityText val: " .. (frame._qualityText and frame._qualityText:GetText() or "nil"))
+            PD.Print("GearTypeText val: " .. (frame._gearTypeText and frame._gearTypeText:GetText() or "nil"))
+        end
+        PD.Print("SpecText ref: " .. (frame._specText and "OK" or "MISSING"))
+        if frame._specText then
+            PD.Print("SpecText: Shown=" .. (frame._specText:IsShown() and "YES" or "NO") .. " val: " .. (frame._specText:GetText() or "nil"))
+        end
+        local playerData = PD.playersByGUID[guid]
+        PD.Print("Data: Class=" .. (playerData and playerData.class or "nil") .. " Spec=" .. (playerData and playerData.spec or "nil"))
+        PD.Print("---------------------------")
+        -- Force a refresh
+        PD.ShowHighlight("target")
+        PD.Print("UI Refresh forced.")
 
     elseif cmd == "alerttest" then
         if PD.ShowTopAlert then
@@ -60,7 +196,15 @@ SlashCmdList["PLAYERDETECTOR"] = function(msg)
         PD.Print("Recent deaths:")
         for i = 1, math.min(10, #PD.db.deathLog) do
             local death = PD.db.deathLog[i]
-            PD.Print("  " .. (death.killer or "Unknown") .. " - " .. date("%H:%M:%S", death.time))
+            local how = (death.attribution == "probable") and " (probable)" or ""
+            PD.Print("  " .. (death.killer or "Unknown") .. how .. " - " .. date("%H:%M:%S", death.time))
+        end
+
+    elseif cmd == "attribution" then
+        if PD.PrintAttributionStatus then
+            PD.PrintAttributionStatus()
+        else
+            PD.Print("Attribution module not loaded")
         end
 
     elseif cmd == "toxic" then
@@ -108,6 +252,7 @@ SlashCmdList["PLAYERDETECTOR"] = function(msg)
             local count = 0
             if PD.db and PD.db.toxicPlayers then
                 for _ in pairs(PD.db.toxicPlayers) do count = count + 1 end
+                PD.toxicGen = (PD.toxicGen or 0) + 1
                 PD.db.toxicPlayers = {}
             end
             PD.toxicAlertCooldown = {}  -- Clear alert cooldowns too
@@ -158,23 +303,16 @@ SlashCmdList["PLAYERDETECTOR"] = function(msg)
         PD.recentEnemies = {}
         PD.Print("Enemy list cleared")
 
-    elseif cmd == "gankreport" then
-        if PD.db.gankReportEnabled == false then
-            PD.db.gankReportEnabled = true
-            PD.Print("Gank auto-report " .. PD.ColorText("ENABLED", 0, 1, 0))
+    elseif cmd == "gankreport" or cmd == "channels" then
+        -- v4.3: one opt-in switch for public gank reports (default OFF). The
+        -- report itself is sent from a click / typed command (GankReport.lua).
+        local on = not PD.GetSetting("gankReportChannels")
+        PD.SetSetting("gankReportChannels", on)
+        if on then
+            PD.Print("Public gank reports " .. PD.ColorText("ON", 0, 1, 0)
+                .. " - after a gank you get a Send button / /pd report (LocalDefense or General, one report per gank encounter of up to 15 min)")
         else
-            PD.db.gankReportEnabled = false
-            PD.Print("Gank auto-report " .. PD.ColorText("DISABLED", 1, 0, 0))
-        end
-
-    elseif cmd == "channels" then
-        -- Toggle channel broadcasting for gank reports
-        if PD.db.settings.gankReportChannels == false then
-            PD.db.settings.gankReportChannels = true
-            PD.Print("Gank report broadcasting " .. PD.ColorText("ENABLED", 0, 1, 0) .. " (General/LocalDefense/WorldDefense)")
-        else
-            PD.db.settings.gankReportChannels = false
-            PD.Print("Gank report broadcasting " .. PD.ColorText("DISABLED", 1, 0, 0))
+            PD.Print("Public gank reports " .. PD.ColorText("OFF", 1, 0, 0) .. " (deaths are still recorded locally)")
         end
 
     elseif cmd == "pvpflag" then
@@ -216,6 +354,156 @@ SlashCmdList["PLAYERDETECTOR"] = function(msg)
             PD.Print("Usage: /pd color <preset>")
             PD.Print("Available presets: default, vibrant, stealth, neon, classic")
             PD.Print("Current preset: " .. (PD.db.settings.colorPreset or "default"))
+        end
+
+    elseif cmd == "assets" then
+        local scope = args[2] or "status"
+        local value = args[3]
+        PD.db.settings = PD.db.settings or {}
+
+        if scope == "list" or scope == "select" or scope == "available" then
+            PrintSelectableAssets()
+        elseif scope == "builtin" then
+            if PD.SetTextureTheme then
+                PD.SetTextureTheme("builtin")
+            end
+            if PD.SetSoundTheme then
+                PD.SetSoundTheme("builtin")
+            end
+            if PD.ClearAllSoundThemeOverrides then
+                PD.ClearAllSoundThemeOverrides()
+            end
+            PD.Print("Asset mode: built-in WoW textures and sounds")
+        elseif scope == "status" then
+            PrintUnifiedThemeStatus()
+            PrintTextureStatus()
+            PrintSoundStatus()
+        else
+            local themeName = scope
+            if value and value ~= "" then
+                themeName = value
+            end
+
+            if not (PD.IsValidUnifiedTheme and PD.IsValidUnifiedTheme(themeName)) then
+                PD.Print("Unknown asset theme: " .. tostring(themeName) .. ". Use /pd assets list")
+                return
+            end
+
+            if PD.SetUnifiedTheme then
+                PD.SetUnifiedTheme(themeName, true)
+            end
+            PD.Print("Asset theme set to: " .. themeName)
+        end
+
+        if PD.LoadMapPinsFromDB and WorldMapFrame and WorldMapFrame:IsShown() then
+            PD.LoadMapPinsFromDB()
+        end
+
+    elseif cmd == "theme" or cmd == "themes" then
+        local arg1 = args[2] or "status"
+        if arg1 == "status" then
+            PrintUnifiedThemeStatus()
+        elseif arg1 == "list" then
+            local themes = PD.GetAvailableUnifiedThemes and PD.GetAvailableUnifiedThemes() or { "builtin" }
+            PD.Print("Unified themes: " .. table.concat(themes, ", "))
+        else
+            if not (PD.IsValidUnifiedTheme and PD.IsValidUnifiedTheme(arg1)) then
+                PD.Print("Unknown unified theme. Use /pd theme list")
+                return
+            end
+            if PD.SetUnifiedTheme then
+                PD.SetUnifiedTheme(arg1, true)
+            end
+            PrintUnifiedThemeStatus()
+            PrintTextureStatus()
+            PrintSoundStatus()
+        end
+
+        if PD.LoadMapPinsFromDB and WorldMapFrame and WorldMapFrame:IsShown() then
+            PD.LoadMapPinsFromDB()
+        end
+
+    elseif cmd == "texture" or cmd == "textures" then
+        local arg1 = args[2] or "status"
+
+        if arg1 == "status" then
+            PrintTextureStatus()
+        elseif arg1 == "list" then
+            local themes = PD.GetAvailableTextureThemes and PD.GetAvailableTextureThemes() or {}
+            PD.Print("Texture themes: " .. table.concat(themes, ", "))
+        else
+            if not (PD.IsValidTextureTheme and PD.IsValidTextureTheme(arg1)) then
+                PD.Print("Unknown texture theme. Use /pd texture list")
+                return
+            end
+            if PD.SetTextureTheme then
+                PD.SetTextureTheme(arg1)
+            end
+            PrintTextureStatus()
+        end
+
+        if PD.LoadMapPinsFromDB and WorldMapFrame and WorldMapFrame:IsShown() then
+            PD.LoadMapPinsFromDB()
+        end
+
+    elseif cmd == "sound" or cmd == "sounds" then
+        local arg1 = args[2] or "status"
+        local arg2 = args[3]
+        local arg3 = args[4]
+
+        if arg1 == "status" then
+            PrintSoundStatus()
+        elseif arg1 == "list" then
+            local themes = PD.GetAvailableSoundThemes and PD.GetAvailableSoundThemes() or {}
+            PD.Print("Alert groups:")
+            for _, g in ipairs(PD.GetSoundGroupOrder and PD.GetSoundGroupOrder() or {}) do
+                PD.Print("  " .. g .. " - " .. (SOUND_GROUP_LABELS[g] or g))
+            end
+            PD.Print("Classic packs: " .. table.concat(themes, ", "))
+        elseif arg1 == "test" then
+            local testGroup = arg2
+            if not (PD.IsValidSoundGroup and PD.IsValidSoundGroup(testGroup)) then
+                PD.Print("Usage: /pd sound test <detected|kill|death|gank|targeted|threat|special|trap|resurrect>")
+                return
+            end
+            local ev = PD.AlertEventForKind and PD.AlertEventForKind(testGroup) or "spotted"
+            local ok = PD.PreviewSound and PD.PreviewSound(ev)
+            PD.Print("Sound group " .. testGroup .. " (" .. ev .. "): " .. (ok and "played" or "not played (/pd alerts debug " .. ev .. ")"))
+        elseif arg1 == "set" then
+            local groupName = arg2
+            local themeName = arg3
+            if not groupName or not themeName then
+                PD.Print("Usage: /pd sound set <group> <builtin|pack>")
+                return
+            end
+            local ok, canonical = PD.SetSoundThemeOverride and PD.SetSoundThemeOverride(groupName, themeName)
+            if not ok then
+                PD.Print("Unknown group or theme. Use /pd sound list")
+                return
+            end
+            PD.Print(string.format("Alert group %s now uses %s", canonical, themeName))
+        elseif arg1 == "clear" then
+            local groupName = arg2
+            if not groupName then
+                PD.Print("Usage: /pd sound clear <group>")
+                return
+            end
+            local ok, canonical = PD.ClearSoundThemeOverride and PD.ClearSoundThemeOverride(groupName)
+            if not ok then
+                PD.Print("Unknown sound group. Use /pd sound list")
+                return
+            end
+            PD.Print(string.format("Alert group %s reset to the default sound", canonical))
+        else
+            local themeName = arg1
+            if not (PD.IsValidSoundTheme and PD.IsValidSoundTheme(themeName)) then
+                PD.Print("Unknown sound theme. Use /pd sound list")
+                return
+            end
+            if PD.SetSoundTheme then
+                PD.SetSoundTheme(themeName)
+            end
+            PD.Print("Sound pack applied to every alert: " .. themeName)
         end
 
     elseif cmd == "zone" then
@@ -558,8 +846,12 @@ SlashCmdList["PLAYERDETECTOR"] = function(msg)
     -- end
 
     elseif cmd == "perf" then
-        local stats = PD.GetPerformanceStats()
-        PD.Print(stats)
+        -- v4.4.1: memory + driver + pools + cache sizes (always a command reply)
+        PD.PerfReport()
+        if PD.GetPerformanceStats then
+            local ok, stats = pcall(PD.GetPerformanceStats)
+            if ok and stats then PD.Reply(stats) end
+        end
 
     elseif cmd == "perfmode" then
         if not PD.db or not PD.db.settings then
@@ -592,9 +884,68 @@ SlashCmdList["PLAYERDETECTOR"] = function(msg)
             for _ in pairs(PD.db.gearData) do gearDataCount = gearDataCount + 1 end
         end
 
-        PD.Print(string.format("Tracked Enemies: %d/%d", enemyCount, PD.MAX_RECENT_ENEMIES))
-        PD.Print(string.format("PvP Records: %d/%d", pvpRecordCount, PD.MAX_PVP_RECORDS))
-        PD.Print(string.format("Gear Data: %d", gearDataCount))
+        PD.Print(string.format("Tracked Enemies (session cache): %d/%d", enemyCount, PD.MAX_RECENT_ENEMIES))
+        PD.Print(string.format("PvP Records: %d (kept forever)", pvpRecordCount))
+        PD.Print(string.format("Gear Data: %d (kept forever)", gearDataCount))
+        PD.Print("More detail: /pd perf")
+
+    elseif cmd == "users" or cmd == "addonusers" or cmd == "whoaddon" then
+        local activeWindow = tonumber(args[2]) or 900
+        if activeWindow < 60 then activeWindow = 60 end
+
+        local users = PD.GetActiveAddonUsers and PD.GetActiveAddonUsers(activeWindow) or {}
+        if #users == 0 then
+            PD.Print("No addon peers seen in the last " .. tostring(activeWindow) .. "s.")
+            return
+        end
+
+        PD.Print(string.format("Addon peers seen in last %ds: %d", activeWindow, #users))
+        for i = 1, #users do
+            local info = users[i]
+            local age = time() - (info.lastSeen or time())
+            local ago = age < 60 and (age .. "s") or (math.floor(age / 60) .. "m")
+            PD.Print(string.format("  %s - %s %s (%s ago)",
+                tostring(info.name or "?"),
+                tostring(info.version or "?"),
+                tostring(info.zone or "Unknown"),
+                ago))
+        end
+
+    elseif cmd == "errors" then
+        if subcmd == "clear" then
+            if PD.ClearAddonErrors then
+                PD.ClearAddonErrors()
+                PD.Print("Addon error log cleared")
+            else
+                PD.Print("Error log API unavailable")
+            end
+            return
+        end
+
+        local maxCount = 10
+        if args[2] == "all" then
+            maxCount = 50
+        elseif tonumber(args[2]) then
+            maxCount = math.max(1, math.min(50, tonumber(args[2])))
+        end
+
+        local errors = PD.GetRecentAddonErrors and PD.GetRecentAddonErrors(maxCount) or {}
+        if #errors == 0 then
+            PD.Print("No addon errors captured")
+            return
+        end
+
+        PD.Print(string.format("Recent addon errors (%d shown):", #errors))
+        for i = 1, #errors do
+            local entry = errors[i]
+            local at = entry.time and date("%m/%d %H:%M:%S", entry.time) or "?"
+            local msg = tostring(entry.error or "unknown")
+            if string.len(msg) > 180 then
+                msg = string.sub(msg, 1, 177) .. "..."
+            end
+            PD.Print(string.format("  %s [%s] %s", at, tostring(entry.source or "runtime"), msg))
+        end
+        PD.Print("Use /pd errors clear to reset")
 
     elseif cmd == "resetperf" then
         PD.ResetPerformanceStats()
@@ -642,31 +993,43 @@ SlashCmdList["PLAYERDETECTOR"] = function(msg)
         end
 
     else
-        PD.Print("|cff00ff00PlayerDetector v4.0 Commands:|r")
+        PD.Print("|cff00ff00PlayerDetector v4.3 Commands:|r")
         PD.Print("|cffFFFF00Core:|r")
+        PD.Print("  /pd debug on|off     - Toggle debug messages")
+        PD.Print("  /pd debug boxes [off] - Why each nameplate got (or didn't get) a box + a test box at screen centre")
+        PD.Print("  /pd debug pins       - World map pin sizes, zoom and which update path fired (open the map first)")
         PD.Print("  /pd list             - Show tracked enemies")
         PD.Print("  /pd info [name]      - Detailed enemy info")
         PD.Print("  /pd zone             - Show current zone threat level")
         PD.Print("  /pd clear            - Clear enemy list")
         PD.Print("|cffFFFF00PvP & Tracking:|r")
         PD.Print("  /pd deaths           - Show recent deaths")
+        PD.Print("  /pd attribution      - Show how kills/deaths are being attributed")
         PD.Print("  /pd pvp              - PvP module controls")
         PD.Print("  /pd toxic            - Show toxic players")
         PD.Print("  /pd toxic clear      - Clear toxic player list")
         PD.Print("  /pd toxic hotspots   - Show griefer hotspot zones")
-        PD.Print("  /pd gankreport       - Toggle auto gank reporting")
-        PD.Print("  /pd channels         - Toggle gank broadcast")
+        PD.Print("  /pd channels         - Public gank reports on/off (default OFF; alias /pd gankreport)")
         PD.Print("  /pd map              - Show gank/kill locations")
         PD.Print("  /pd history          - Show kill/death history")
         PD.Print("|cffFFFF00Customization:|r")
         PD.Print("  /pd border <1-10>    - Set border width")
         PD.Print("  /pd color <preset>   - Set color preset")
+        PD.Print("  /pd assets ...       - Toggle builtin/custom textures and sounds")
+        PD.Print("  /pd assets list      - List top-level asset themes")
+        PD.Print("  /pd assets <theme>   - Set both texture and sound themes")
+        PD.Print("  /pd theme ...        - Set matching sound + texture themes")
+        PD.Print("  /pd texture ...      - Select texture theme folders")
+        PD.Print("  /pd sound ...        - Route alert groups to builtin or named sound themes")
         PD.Print("  /pd pvpflag on|off   - Enemy territory requires PvP flag for box")
         PD.Print("  /pd alert <name>     - Add custom alert")
         PD.Print("|cffFFFF00Performance:|r")
         PD.Print("  /pd perf             - Show performance stats")
         PD.Print("  /pd perfmode         - Toggle performance mode")
         PD.Print("  /pd memory           - Show memory usage")
+        PD.Print("  /pd users [seconds]  - Show addon users seen recently")
+        PD.Print("  /pd errors [n|all]   - Show captured addon errors")
+        PD.Print("  /pd errors clear     - Clear captured addon errors")
         PD.Print("  /pd cleanup          - Manual cleanup")
         PD.Print("  /pd autocleanup      - Toggle auto cleanup")
         PD.Print("  /pd resetperf        - Reset perf stats")
@@ -675,5 +1038,24 @@ SlashCmdList["PLAYERDETECTOR"] = function(msg)
         PD.Print("  /pd mapload          - Load all map markers")
         PD.Print("  /pd mapclear         - Clear all map markers")
         PD.Print("  /pd showmap          - Open map with markers")
+        if PD.PrintEnhancementHelp then
+            PD.PrintEnhancementHelp()
+        end
     end
 end
+
+-- v4.4.0: every bare PD.Print() inside a typed /pd command is a "reply" and
+-- always reaches chat, whatever the chat level (see PD.Chat in Utils.lua).
+do
+    local rawSlash = SlashCmdList["PLAYERDETECTOR"]
+    PD.RawSlashHandler = rawSlash
+    SlashCmdList["PLAYERDETECTOR"] = function(msg)
+        PD._inCommand = (PD._inCommand or 0) + 1
+        local ok, err = pcall(rawSlash, msg or "")
+        PD._inCommand = math.max(0, (PD._inCommand or 1) - 1)
+        if not ok then PD.ChatError("|cffff4444Command error:|r " .. tostring(err)) end
+    end
+end
+
+-- v4.3.7: load marker (last line; missing in /pd selftest = this file stopped with an error)
+do local pd = _G.PlayerDetector; if pd and pd.MarkFileLoaded then pd.MarkFileLoaded("Commands.lua") end end

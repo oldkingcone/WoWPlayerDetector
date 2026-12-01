@@ -1,8 +1,14 @@
+----------------------------------------------------------------------
+-- PlayerDetector v4.0 - Combat
+-- Combat log detection and death tracking
+----------------------------------------------------------------------
+
 local PD = _G.PlayerDetector
 if not PD then error("PlayerDetector core not loaded before Combat.lua!") end
 
 local COMBATLOG_OBJECT_REACTION_HOSTILE = 0x00000040
 local COMBATLOG_OBJECT_REACTION_FRIENDLY = 0x00000010
+local COMBATLOG_OBJECT_TYPE_PLAYER = 0x00000400
 local SPELL_PHASE_CASTING = "casting"
 local SPELL_PHASE_CAST = "cast"
 local SPELL_PHASE_IMPACT = "impact"
@@ -24,7 +30,125 @@ local STEALTH_DETECTION_SPELLS = {
     [132] = { name = "Detect Invisibility", kind = "buff" },
 }
 
+local IsSecretValue = issecretvalue
+
+local function IsUsableCombatValue(value)
+    return not (IsSecretValue and IsSecretValue(value)) and value ~= nil
+end
+
+local function IsPlayerCombatLogUnit(guid, flags)
+    if flags and bit.band(flags, COMBATLOG_OBJECT_TYPE_PLAYER) ~= 0 then
+        return true
+    end
+    return IsUsableCombatValue(guid) and tostring(guid):match("^Player%-") ~= nil
+end
+
+local DAMAGE_EVENTS = {
+    DAMAGE_SHIELD = true,
+    DAMAGE_SPLIT = true,
+    ENVIRONMENTAL_DAMAGE = true,
+    RANGE_DAMAGE = true,
+    SPELL_DAMAGE = true,
+    SPELL_PERIODIC_DAMAGE = true,
+    SWING_DAMAGE = true,
+}
+
+local function IsHostilePlayerCombatLogUnit(guid, flags)
+    return IsPlayerCombatLogUnit(guid, flags)
+        and flags
+        and bit.band(flags, COMBATLOG_OBJECT_REACTION_HOSTILE) ~= 0
+end
+
+local function GetCombatLedgerKey(guid)
+    if not IsUsableCombatValue(guid) then return nil end
+    return (PD.NormalizePlayerGUID and PD.NormalizePlayerGUID(guid)) or string.upper(tostring(guid))
+end
+
+local function GetOrCreateCombatLedgerEntry(guid, name, now)
+    if not PD.db then return nil end
+
+    local key = GetCombatLedgerKey(guid)
+    if not key then return nil end
+
+    PD.db.pvpCombatLedger = PD.db.pvpCombatLedger or {}
+    local entry = PD.db.pvpCombatLedger[key]
+    if not entry then
+        entry = {
+            guid = key,
+            name = IsUsableCombatValue(name) and name or "Unknown",
+            firstSeen = now,
+            lastSeen = now,
+            combatEvents = 0,
+            incomingEvents = 0,
+            outgoingEvents = 0,
+            incomingDamageEvents = 0,
+            outgoingDamageEvents = 0,
+            kills = 0,
+            deaths = 0,
+        }
+        PD.db.pvpCombatLedger[key] = entry
+    end
+
+    if IsUsableCombatValue(name) then
+        entry.name = name
+    end
+    entry.lastSeen = now
+    return entry, key
+end
+
+local function TrackCombatLogPvPActivity(event, sourceGUID, sourceName, sourceFlags, destGUID, destName, destFlags, spellID, spellName)
+    if not PD.playerGUID then return end
+
+    local enemyGUID, enemyName, direction
+    if sourceGUID == PD.playerGUID and IsHostilePlayerCombatLogUnit(destGUID, destFlags) then
+        enemyGUID, enemyName, direction = destGUID, destName, "outgoing"
+    elseif destGUID == PD.playerGUID and IsHostilePlayerCombatLogUnit(sourceGUID, sourceFlags) then
+        enemyGUID, enemyName, direction = sourceGUID, sourceName, "incoming"
+    else
+        return
+    end
+
+    local now = time()
+    local entry = GetOrCreateCombatLedgerEntry(enemyGUID, enemyName, now)
+    if not entry then return end
+
+    entry.combatEvents = (entry.combatEvents or 0) + 1
+    entry.lastEvent = event
+    entry.lastEventTime = now
+    entry.lastSpellID = spellID
+    entry.lastSpellName = spellName
+    entry[direction .. "Events"] = (entry[direction .. "Events"] or 0) + 1
+    if DAMAGE_EVENTS[event] then
+        entry[direction .. "DamageEvents"] = (entry[direction .. "DamageEvents"] or 0) + 1
+    end
+end
+
+function PD.RecordCombatLogPvPOutcome(guid, name, outcome, eventTime)
+    if outcome ~= "kill" and outcome ~= "death" then return end
+
+    local now = eventTime or time()
+    local entry, key = GetOrCreateCombatLedgerEntry(guid, name, now)
+    if not entry or not key then return end
+
+    PD.pvpCombatOutcomeDedup = PD.pvpCombatOutcomeDedup or {}
+    local dedupKey = key .. ":" .. outcome
+    local last = PD.pvpCombatOutcomeDedup[dedupKey]
+    if last and (now - last) < 5 then return end
+    PD.pvpCombatOutcomeDedup[dedupKey] = now
+
+    if outcome == "kill" then
+        entry.kills = (entry.kills or 0) + 1
+    else
+        entry.deaths = (entry.deaths or 0) + 1
+    end
+    entry.lastOutcome = outcome
+    entry.lastOutcomeTime = now
+end
+
+-- High-impact enemy spells worth explicit PvP warnings.
+-- Boost values are temporary threat increases for the current fight session vs that GUID.
 local DANGEROUS_SPELLS = {
+    -- CAST START (incoming control or burst setup)
     [118] = { name = "Polymorph", phase = SPELL_PHASE_CASTING, boost = 1.5, cooldown = 8, severity = 3 },
     [5782] = { name = "Fear", phase = SPELL_PHASE_CASTING, boost = 1.2, cooldown = 8, severity = 3 },
     [33786] = { name = "Cyclone", phase = SPELL_PHASE_CASTING, boost = 1.8, cooldown = 8, severity = 4 },
@@ -108,7 +232,11 @@ local function ShowDangerSpellVisual(casterName, spellLabel, phase, severity)
         end
     end
 
-    PlaySound(SOUNDKIT.RAID_WARNING or 8959)
+    if PD.PlayAlertSound then
+        PD.PlayAlertSound("threat", "danger-overlay", 0.2, "Master")
+    else
+        PlaySound(SOUNDKIT.RAID_WARNING or 8959)
+    end
 end
 
 local function IsActivelyEngagingPlayer(sourceGUID, destGUID)
@@ -130,16 +258,18 @@ end
 local function FindFriendlyInRenderRangeByGUID(targetGUID)
     if not targetGUID then return nil, nil end
 
+    -- Fast path: visible friendly player nameplates.
     for i = 1, 40 do
         local unit = "nameplate" .. i
-        if UnitExists(unit) and UnitGUID(unit) == targetGUID and PD.IsFriendlyPlayer(unit) then
+        if UnitExists(unit) and PD.SafeUnitGUID(unit) == targetGUID and PD.IsFriendlyPlayer(unit) then
             return unit, UnitName(unit)
         end
     end
 
+    -- Fallbacks when friendly nameplates are hidden or out of plate range.
     local fixedUnits = { "target", "mouseover", "focus" }
     for _, unit in ipairs(fixedUnits) do
-        if UnitExists(unit) and UnitGUID(unit) == targetGUID and PD.IsFriendlyPlayer(unit) then
+        if UnitExists(unit) and PD.SafeUnitGUID(unit) == targetGUID and PD.IsFriendlyPlayer(unit) then
             return unit, UnitName(unit)
         end
     end
@@ -147,7 +277,7 @@ local function FindFriendlyInRenderRangeByGUID(targetGUID)
     local maxParty = (GetNumSubgroupMembers and GetNumSubgroupMembers()) or 0
     for i = 1, maxParty do
         local unit = "party" .. i
-        if UnitExists(unit) and UnitGUID(unit) == targetGUID and PD.IsFriendlyPlayer(unit) then
+        if UnitExists(unit) and PD.SafeUnitGUID(unit) == targetGUID and PD.IsFriendlyPlayer(unit) then
             return unit, UnitName(unit)
         end
     end
@@ -156,7 +286,7 @@ local function FindFriendlyInRenderRangeByGUID(targetGUID)
         local maxRaid = (GetNumGroupMembers and GetNumGroupMembers()) or 0
         for i = 1, maxRaid do
             local unit = "raid" .. i
-            if UnitExists(unit) and UnitGUID(unit) == targetGUID and PD.IsFriendlyPlayer(unit) then
+            if UnitExists(unit) and PD.SafeUnitGUID(unit) == targetGUID and PD.IsFriendlyPlayer(unit) then
                 return unit, UnitName(unit)
             end
         end
@@ -207,6 +337,7 @@ local function GetBestPlayerMapPoint()
         return mapID, x, y
     end
 
+    -- Fallback: try child maps if the best map has no reliable player position.
     if bestMapID and C_Map.GetMapChildrenInfo then
         local children = C_Map.GetMapChildrenInfo(bestMapID) or {}
         for _, child in ipairs(children) do
@@ -229,7 +360,7 @@ end
 local function UnitMatchesEnemy(unit, guid, name)
     if not unit or not UnitExists(unit) then return false end
 
-    if guid and UnitGUID(unit) == guid then
+    if guid and PD.SafeUnitGUID(unit) == guid then
         return true
     end
 
@@ -415,7 +546,7 @@ end
 local function HandleEnemyAttackingFriendlyInRange(event, sourceGUID, sourceName, sourceFlags, destGUID, destName, destFlags, spellName)
     if not sourceGUID or not sourceName or not destGUID then return end
     if not IsFriendlyUnderAttackEvent(event) then return end
-    if not sourceGUID:match("^Player%-") then return end
+    if not IsUsableCombatValue(sourceGUID) or not sourceGUID:match("^Player%-") then return end
     if sourceGUID == PD.playerGUID then return end
 
     -- Hostile enemy source only
@@ -424,7 +555,7 @@ local function HandleEnemyAttackingFriendlyInRange(event, sourceGUID, sourceName
     end
 
     -- Destination must be player and friendly to us, and currently rendered
-    if not destGUID:match("^Player%-") then return end
+    if not IsUsableCombatValue(destGUID) or not destGUID:match("^Player%-") then return end
     if destGUID == PD.playerGUID then return end
     if not destFlags or bit.band(destFlags, COMBATLOG_OBJECT_REACTION_FRIENDLY) == 0 then return end
 
@@ -432,6 +563,7 @@ local function HandleEnemyAttackingFriendlyInRange(event, sourceGUID, sourceName
     if not friendlyUnit then return end
     local now = time()
 
+    -- Track this state for highlight info-box indicator
     PD.enemyAttackingFriendly = PD.enemyAttackingFriendly or {}
     PD.enemyAttackingFriendly[sourceGUID] = {
         lastSeen = now,
@@ -440,6 +572,7 @@ local function HandleEnemyAttackingFriendlyInRange(event, sourceGUID, sourceName
         spellName = spellName
     }
 
+    -- Record/update detected enemy from this engagement
     if PD.RecordEnemy then
         PD.RecordEnemy(sourceName, sourceGUID, nil, nil, nil)
     end
@@ -449,6 +582,7 @@ local function HandleEnemyAttackingFriendlyInRange(event, sourceGUID, sourceName
         pcall(PD.DetectSpecFromSpell, sourceGUID, sourceName, spellName)
     end
 
+    -- Throttled chat-only alert (no sound for generic friendly-attack detection)
     PD.friendlyUnderAttackThrottle = PD.friendlyUnderAttackThrottle or {}
     local key = sourceGUID .. ":" .. destGUID
     local last = PD.friendlyUnderAttackThrottle[key]
@@ -480,7 +614,7 @@ end
 
 local function HandleDangerousEnemySpell(event, sourceGUID, sourceName, sourceFlags, destGUID, spellID, spellName)
     if not sourceGUID or not sourceName or sourceGUID == PD.playerGUID then return end
-    if not sourceGUID:match("^Player%-") then return end
+    if not IsUsableCombatValue(sourceGUID) or not sourceGUID:match("^Player%-") then return end
     if not sourceFlags or bit.band(sourceFlags, COMBATLOG_OBJECT_REACTION_HOSTILE) == 0 then return end
 
     local spellDef = spellID and DANGEROUS_SPELLS[spellID]
@@ -511,6 +645,7 @@ local function HandleDangerousEnemySpell(event, sourceGUID, sourceName, sourceFl
     end
     PD.spellAlertThrottle[key] = now
 
+    -- Keep this attacker marked active for the session while warning about casts.
     PD.activeAttackers[sourceGUID] = PD.activeAttackers[sourceGUID] or { name = sourceName, time = now }
     PD.activeAttackers[sourceGUID].name = sourceName
     PD.activeAttackers[sourceGUID].time = now
@@ -542,6 +677,7 @@ local function DiscoverEnemyFromCombatLog(guid, name, flags)
         PD.playersByGUID[guid].detectedViaCombatLog = now
     end
 
+    -- Chat output is throttled using spotted alert cooldown to avoid spam
     local inSanctuary = PD.IsInSanctuaryZone and PD.IsInSanctuaryZone()
     if inSanctuary then
         return
@@ -558,7 +694,11 @@ local function DiscoverEnemyFromCombatLog(guid, name, flags)
         end
         local inAllianceCapital = PD.IsInAllianceCapital and PD.IsInAllianceCapital()
         if (not inAllianceCapital) and ((not PD.ShouldPlayEnemyDetectedSound) or PD.ShouldPlayEnemyDetectedSound(guid)) then
-            PlaySound(SOUNDKIT.RAID_WARNING or 8959)
+            if PD.PlayEnemyDetectedSound then
+                PD.PlayEnemyDetectedSound()
+            else
+                PlaySound(SOUNDKIT.RAID_WARNING or 8959)
+            end
         end
     end
 end
@@ -600,7 +740,7 @@ end
 
 local function HandleEnemyResurrectionEvent(event, sourceGUID, sourceName, destGUID, destName, spellID, spellName)
     if not destGUID or not destName then return end
-    if not destGUID:match("^Player%-") then return end
+    if not IsUsableCombatValue(destGUID) or not destGUID:match("^Player%-") then return end
 
     local isResurrectEvent = false
     if event == "SPELL_RESURRECT" then
@@ -630,7 +770,9 @@ local function HandleEnemyResurrectionEvent(event, sourceGUID, sourceName, destG
     local spellText = spellName and (" (" .. spellName .. ")") or ""
     PD.Print(PD.ColorText("Enemy resurrected:", 1, 0.25, 0.25) .. " " .. tostring(destName) .. caster .. spellText)
 
-    if PD.PlayThreatAlertSound then
+    if PD.PlayAlertSound then
+        PD.PlayAlertSound("resurrect", destGUID, 20, "Master")
+    elseif PD.PlayThreatAlertSound then
         PD.PlayThreatAlertSound("resurrect", destGUID, 20)
     else
         PlaySound((SOUNDKIT and SOUNDKIT.ALARM_CLOCK_WARNING_3) or 12867)
@@ -641,7 +783,7 @@ local function HandleEnemyRangedAttackOnPlayer(event, sourceGUID, sourceName, so
     if not RANGED_PLAYER_ATTACK_EVENTS[event] then return end
     if destGUID ~= PD.playerGUID then return end
     if not sourceGUID or not sourceName or sourceGUID == PD.playerGUID then return end
-    if not sourceGUID:match("^Player%-") then return end
+    if not IsUsableCombatValue(sourceGUID) or not sourceGUID:match("^Player%-") then return end
     if not sourceFlags or bit.band(sourceFlags, COMBATLOG_OBJECT_REACTION_HOSTILE) == 0 then return end
 
     local now = time()
@@ -666,7 +808,9 @@ local function HandleEnemyRangedAttackOnPlayer(event, sourceGUID, sourceName, so
     local classColor = PD.GetClassColor(enemyClass)
     PD.Print(PD.ColorText("Ranged attack on you:", 1, 0.5, 0.15) .. " " .. classColor .. sourceName .. "|r via " .. attackLabel)
 
-    if PD.PlayThreatAlertSound then
+    if PD.PlayAlertSound then
+        PD.PlayAlertSound("threat", sourceGUID, cd, "Master")
+    elseif PD.PlayThreatAlertSound then
         PD.PlayThreatAlertSound("ranged", sourceGUID, cd)
     else
         PlaySound((SOUNDKIT and SOUNDKIT.ALARM_CLOCK_WARNING_2) or 12866)
@@ -688,7 +832,7 @@ local function ResolveEnemyRace(sourceGUID, sourceName)
 
     local function ReadRaceFromUnit(unit)
         if not unit or not UnitExists(unit) then return nil end
-        if sourceGUID and UnitGUID(unit) ~= sourceGUID then return nil end
+        if sourceGUID and PD.SafeUnitGUID(unit) ~= sourceGUID then return nil end
         local _, race = UnitRace(unit)
         if race and race ~= "Unknown" then
             local unitName = UnitName(unit)
@@ -729,6 +873,7 @@ local function IsStealthDetectionSpell(spellID, spellName)
         return { name = "Flare", kind = "hunter" }
     end
 
+    -- Catch consumables and buffs that explicitly advertise stealth/visibility detection.
     if (string.find(lower, "detect", 1, true) and string.find(lower, "invis", 1, true))
         or string.find(lower, "catseye", 1, true)
         or string.find(lower, "paranoia", 1, true)
@@ -744,14 +889,14 @@ local function ResolveUnitByGUID(guid)
 
     local fixedUnits = { "target", "mouseover", "focus" }
     for _, unit in ipairs(fixedUnits) do
-        if UnitExists(unit) and UnitGUID(unit) == guid then
+        if UnitExists(unit) and PD.SafeUnitGUID(unit) == guid then
             return unit
         end
     end
 
     for i = 1, 40 do
         local unit = "nameplate" .. i
-        if UnitExists(unit) and UnitGUID(unit) == guid then
+        if UnitExists(unit) and PD.SafeUnitGUID(unit) == guid then
             return unit
         end
     end
@@ -760,7 +905,7 @@ local function ResolveUnitByGUID(guid)
 end
 
 local function IsLikelyHostileSource(sourceGUID, sourceFlags, sourceName)
-    if not sourceGUID or not sourceGUID:match("^Player-") then return false end
+    if not IsUsableCombatValue(sourceGUID) or not sourceGUID:match("^Player-") then return false end
 
     if sourceFlags and bit.band(sourceFlags, COMBATLOG_OBJECT_REACTION_HOSTILE) > 0 then
         return true
@@ -787,9 +932,10 @@ local function IsLikelyHostileSource(sourceGUID, sourceFlags, sourceName)
 end
 
 local function HandleStealthDetectionAlert(event, sourceGUID, sourceName, sourceFlags, spellID, spellName)
+    -- Spell-based stealth-detection alerts are player-only; NPC detector units are tracked in Detection.lua.
     if (event ~= "SPELL_CAST_SUCCESS") and (event ~= "SPELL_AURA_APPLIED") then return end
     if not sourceGUID or not sourceName or sourceGUID == PD.playerGUID then return end
-    if not sourceGUID:match("^Player%-") then return end
+    if not IsUsableCombatValue(sourceGUID) or not sourceGUID:match("^Player%-") then return end
     if not ShouldShowStealthDetectionAlert() then return end
 
     local detectDef = IsStealthDetectionSpell(spellID, spellName)
@@ -820,13 +966,143 @@ local function HandleStealthDetectionAlert(event, sourceGUID, sourceName, source
     end
 end
 
+----------------------------------------------------------------------
+-- Record a kill of an enemy player by the user.
+-- Shared by the legacy combat-log path (dead on Forever: the client has no
+-- CombatLogGetCurrentEventInfo) and by the PARTY_KILL event handler in
+-- ForeverAttribution.lua, which is the path that works on Forever 1.60.
+-- opts (optional): { class = "WARRIOR", level = 60, realm = "Realm" }
+----------------------------------------------------------------------
+function PD.RecordEnemyPlayerKill(destGUID, destName, event, opts)
+    if not IsUsableCombatValue(destName) then return false end
+    opts = opts or {}
+    event = event or "PARTY_KILL"
 
+    -- Deduplicate: PARTY_KILL and UNIT_DIED (or honor-gain) can describe the same kill.
+    -- Only process the first event per victim within a 2-second window.
+    PD.recentKillDedup = PD.recentKillDedup or {}
+    local now_dedup = time()
+    local dedupKey = IsUsableCombatValue(destGUID) and GetCombatLedgerKey(destGUID) or ("NAME:" .. string.upper(ShortName(destName) or destName))
+    local lastKill = PD.recentKillDedup[dedupKey]
+    if lastKill and (now_dedup - lastKill) < 2 then
+        -- Duplicate event within 2s for same victim; skip
+        return false
+    end
+    PD.recentKillDedup[dedupKey] = now_dedup
+    PD.recentKillDedup["NAME:" .. string.upper(ShortName(destName) or destName)] = now_dedup
+    local eventTime = time()
+    local eventMapID, eventX, eventY = GetBestPlayerMapPoint()
+    eventX = eventX or 0
+    eventY = eventY or 0
+    local eventZone = GetZoneText() or GetRealZoneText() or "Unknown"
+
+    -- Do not record if the victim is the player themself
+    if destGUID == PD.playerGUID or destName == UnitName("player") then return false end
+
+    -- Do not record if the victim is in the player's party or raid
+    if IsUsableCombatValue(destGUID) and IsGUIDInGroup and IsGUIDInGroup(destGUID) then return false end
+    for i = 1, GetNumGroupMembers() do
+        local unit = IsInRaid() and ("raid" .. i) or ("party" .. i)
+        if UnitExists(unit) and PD.SafeUnitName(unit) == destName then return false end
+    end
+
+    -- Try to get class and level from the event, the player tables or nameplates
+    local enemyClass, enemyLevel = opts.class, opts.level
+    local guid = IsUsableCombatValue(destGUID) and destGUID or nil
+    local canonicalGuid = guid and GetCombatLedgerKey(guid) or nil
+
+    -- Try to get data from player tables (by GUID - most reliable; keys are canonical GUIDs)
+    local playerData = canonicalGuid and PD.playersByGUID and (PD.playersByGUID[canonicalGuid] or PD.playersByGUID[guid])
+    if playerData then
+        enemyClass = enemyClass or playerData.class
+        enemyLevel = enemyLevel or playerData.level
+    end
+
+    -- Fallback to recentEnemies (by name)
+    if not enemyClass and PD.recentEnemies and PD.recentEnemies[destName] then
+        enemyClass = PD.recentEnemies[destName].class
+        enemyLevel = enemyLevel or PD.recentEnemies[destName].level
+    end
+
+    -- Fallback to target
+    local okTN, targetName = pcall(UnitName, "target")   -- v4.3.7: may be a secret value
+    if not enemyClass and UnitExists and UnitExists("target") and okTN and IsUsableCombatValue(targetName) and targetName == destName then
+        local _, class = UnitClass("target")
+        enemyClass = class
+        enemyLevel = PD.DisplayLevel("target")
+    end
+
+    -- Realm-qualified display name for cross-realm victims (data stays GUID keyed)
+    local displayName = destName
+    if IsUsableCombatValue(opts.realm) and opts.realm ~= "" and not string.find(destName, "-", 1, true) then
+        displayName = destName .. "-" .. opts.realm
+    end
+
+    -- Big on-screen notification (also maintains PD.killStreak used below)
+    if PD.ShowKillNotification then
+        local enemySpec = playerData and playerData.spec or nil
+        pcall(PD.ShowKillNotification, displayName, enemyClass, enemySpec, enemyLevel, guid)
+    end
+
+    -- Record PvP kill with all available data
+    if PD.RecordPvPKill then
+        pcall(PD.RecordPvPKill, destName, enemyClass, enemyLevel, guid)
+    end
+    PD.RecordCombatLogPvPOutcome(guid, destName, "kill", eventTime)
+    MarkRecentlyKilledEnemy(guid, destName, eventTime)
+
+        -- Add kill marker to map (same pattern as death path)
+        local function PlaceKillMarker(mID, mx, my)
+            if mID and mx and my and mx > 0 and my > 0 and PD.AddKillMarker then
+                PD.AddKillMarker(mID, mx, my, destName, enemyClass, nil, enemyLevel, guid, PD.killStreak or 1, eventTime, "you_killed_enemy")
+                if PD.db and PD.db.pvpKillLog then
+                    for i = 1, math.min(5, #PD.db.pvpKillLog) do
+                        local e = PD.db.pvpKillLog[i]
+                        local matchesVictim = (guid and e and e.enemyGuid == guid)
+                            or (not guid and e and e.enemy == destName)
+                        if matchesVictim and ((not e.x) or e.x == 0 or (not e.y) or e.y == 0) then
+                            e.mapID = mID
+                            e.x = mx
+                            e.y = my
+                            break
+                        end
+                    end
+                end
+            end
+        end
+
+        if eventMapID and eventX and eventY and eventX > 0 and eventY > 0 then
+            PlaceKillMarker(eventMapID, eventX, eventY)
+        else
+            C_Timer.After(0.3, function()
+                local retryMapID, rx, ry = GetBestPlayerMapPoint()
+                PlaceKillMarker(retryMapID, rx or 0, ry or 0)
+            end)
+        end
+
+    -- Show kill in chat (from kill log)
+    PD.ChatImportant("You killed " .. displayName .. " (" .. event .. ")")
+    return true
+end
+
+----------------------------------------------------------------------
+-- Combat log handler
+----------------------------------------------------------------------
 function PD.OnCombatLog()
     local combatLogFunc = rawget(_G, "CombatLogGetCurrentEventInfo")
     if not combatLogFunc then return end
     local _, event, _, sourceGUID, sourceName, sourceFlags, _, destGUID, destName, destFlags, _, spellID, spellName = combatLogFunc()
     local playerName = UnitName("player")
 
+    TrackCombatLogPvPActivity(event, sourceGUID, sourceName, sourceFlags, destGUID, destName, destFlags, spellID, spellName)
+    if event == "UNIT_DIED" and destGUID == PD.playerGUID then
+        local lastDamage = PD.lastDamageSource
+        if lastDamage and lastDamage.guid and (time() - (lastDamage.time or 0)) <= 5 then
+            PD.RecordCombatLogPvPOutcome(lastDamage.guid, lastDamage.name, "death")
+        end
+    end
+
+    -- Extended discovery: detect hostile players from combat log beyond nameplate range
     DiscoverEnemyFromCombatLog(sourceGUID, sourceName, sourceFlags)
     DiscoverEnemyFromCombatLog(destGUID, destName, destFlags)
     HandleEnemyResurrectionEvent(event, sourceGUID, sourceName, destGUID, destName, spellID, spellName)
@@ -835,100 +1111,33 @@ function PD.OnCombatLog()
     HandleStealthDetectionAlert(event, sourceGUID, sourceName, sourceFlags, spellID, spellName)
     HandleEnemyAttackingFriendlyInRange(event, sourceGUID, sourceName, sourceFlags, destGUID, destName, destFlags, spellName)
 
-    if sourceGUID and sourceName and sourceGUID:match("^Player%-") and sourceGUID ~= PD.playerGUID and spellName then
+    -- Infer enemy class/spec from combat log spell usage whenever possible
+    if IsUsableCombatValue(sourceGUID) and sourceName and sourceGUID:match("^Player%-") and sourceGUID ~= PD.playerGUID and spellName then
         if sourceFlags and bit.band(sourceFlags, COMBATLOG_OBJECT_REACTION_HOSTILE) > 0 and PD.DetectSpecFromSpell then
             pcall(PD.DetectSpecFromSpell, sourceGUID, sourceName, spellName)
         end
     end
 
-
-    PD.recentKillDedup = PD.recentKillDedup or {}
+    -- Track kills of enemy players by the user (legacy combat-log path).
+    -- On Forever this handler never runs (CombatLogGetCurrentEventInfo is absent);
+    -- ForeverAttribution.lua feeds PARTY_KILL into PD.RecordEnemyPlayerKill instead.
     local isPlayerKillEvent = (event == "PARTY_KILL" or event == "UNIT_DIED" or event == "SPELL_INSTAKILL")
     local isOurKill = (sourceGUID == PD.playerGUID) or (sourceName and playerName and sourceName == playerName)
-    if isPlayerKillEvent and isOurKill and destGUID and destName and destGUID:match("^Player") then
-        local now_dedup = time()
-        local lastKill = PD.recentKillDedup[destGUID]
-        if lastKill and (now_dedup - lastKill) < 2 then
-            return
-        end
-        PD.recentKillDedup[destGUID] = now_dedup
-        local eventTime = time()
-        local eventMapID, eventX, eventY = GetBestPlayerMapPoint()
-        eventX = eventX or 0
-        eventY = eventY or 0
-        local eventZone = GetZoneText() or GetRealZoneText() or "Unknown"
-
-        if destGUID == PD.playerGUID or destName == UnitName("player") then return end
-
-        for i = 1, GetNumGroupMembers() do
-            local unit = IsInRaid() and ("raid" .. i) or ("party" .. i)
-            if UnitExists(unit) and UnitName(unit) == destName then return end
-        end
-
-        local enemyClass, enemyLevel = nil, nil
-        local guid = destGUID
-
-        if PD.playersByGUID and PD.playersByGUID[guid] then
-            local playerData = PD.playersByGUID[guid]
-            enemyClass = playerData.class
-            enemyLevel = playerData.level
-        end
-
-        if not enemyClass and PD.recentEnemies and PD.recentEnemies[destName] then
-            enemyClass = PD.recentEnemies[destName].class
-            enemyLevel = PD.recentEnemies[destName].level
-        end
-
-        if not enemyClass and UnitExists and UnitExists("target") and UnitName("target") == destName then
-            local _, class = UnitClass("target")
-            enemyClass = class
-            enemyLevel = PD.DisplayLevel("target")
-        end
-
-        if PD.RecordPvPKill then
-            pcall(PD.RecordPvPKill, destName, enemyClass, enemyLevel, guid)
-        end
-        MarkRecentlyKilledEnemy(guid, destName, eventTime)
-
-            local function PlaceKillMarker(mID, mx, my)
-                if mID and mx and my and mx > 0 and my > 0 and PD.AddKillMarker then
-                    PD.AddKillMarker(mID, mx, my, destName, enemyClass, nil, enemyLevel, guid, PD.killStreak or 1, eventTime, "you_killed_enemy")
-                    if PD.db and PD.db.pvpKillLog then
-                        for i = 1, math.min(5, #PD.db.pvpKillLog) do
-                            local e = PD.db.pvpKillLog[i]
-                            if e and e.enemyGuid == guid and ((not e.x) or e.x == 0 or (not e.y) or e.y == 0) then
-                                e.mapID = mID
-                                e.x = mx
-                                e.y = my
-                                break
-                            end
-                        end
-                    end
-                end
-            end
-
-            if eventMapID and eventX and eventY and eventX > 0 and eventY > 0 then
-                PlaceKillMarker(eventMapID, eventX, eventY)
-            else
-                C_Timer.After(0.3, function()
-                    local retryMapID, rx, ry = GetBestPlayerMapPoint()
-                    PlaceKillMarker(retryMapID, rx or 0, ry or 0)
-                end)
-            end
-
-        if DEFAULT_CHAT_FRAME then
-            DEFAULT_CHAT_FRAME:AddMessage("|cff00ff00[PD]|r You killed " .. destName .. " (" .. event .. ")")
-        else
-            print("[PD] You killed " .. destName .. " (" .. event .. ")")
-        end
+    if isPlayerKillEvent and isOurKill and IsUsableCombatValue(destName) and IsPlayerCombatLogUnit(destGUID, destFlags) then
+        PD.RecordEnemyPlayerKill(destGUID, destName, event)
     end
 
+    -- Check for toxic behavior
     if PD.CheckToxic then
         PD.CheckToxic()
     end
 
+    -- Detect stealth spells being cast
+    -- (legacy combat-log path, not run on Forever). v4.5.4: the table is built
+    -- once, and only a Player- source counts (a pet's Prowl / Lesser
+    -- Invisibility has a Pet- / Creature- GUID and a pet spell ID).
     if event == "SPELL_CAST_SUCCESS" or event == "SPELL_AURA_APPLIED" then
-        local stealthSpells = {
+        PD.CLEU_STEALTH_SPELLS = PD.CLEU_STEALTH_SPELLS or {
             [1784] = "Stealth",        -- Rogue Stealth
             [5215] = "Prowl",          -- Druid Prowl
             [66] = "Invisibility",     -- Mage Invisibility
@@ -936,14 +1145,18 @@ function PD.OnCombatLog()
             [58984] = "Shadowmeld",    -- Night Elf Shadowmeld
             [1856] = "Vanish",         -- Rogue Vanish
         }
-        if spellID and stealthSpells[spellID] and sourceGUID and sourceName then
-            if sourceGUID:match("^Player") and sourceGUID ~= PD.playerGUID then
+        local stealthSpells = PD.CLEU_STEALTH_SPELLS
+        if spellID and IsUsableCombatValue(spellID) and stealthSpells[spellID] and sourceGUID and sourceName
+            and not (PD.IsPetStealthSpell and PD.IsPetStealthSpell(spellID)) then
+            if IsUsableCombatValue(sourceGUID) and PD.StealthGuidKind and PD.StealthGuidKind(sourceGUID) == "player" and sourceGUID ~= PD.playerGUID then
+                -- Enemy player entered stealth
                 local enemy = PD.recentEnemies[sourceName]
                 if enemy and not enemy.isStealthed then
                     enemy.isStealthed = true
                     enemy.stealthSpell = stealthSpells[spellID]
                     PD.stealthedEnemies[sourceGUID] = { guid = sourceGUID, name = sourceName, lastSeen = time(), partiallyVisible = false }
 
+                    -- Alert only when this enemy is actively engaging us
                     if IsActivelyEngagingPlayer(sourceGUID, destGUID) then
                         local lastAlert = PD.stealthAlertCooldown[sourceGUID] or PD.stealthAlertCooldown[sourceName]
                         if not lastAlert or (time() - lastAlert) > 10 then
@@ -951,7 +1164,7 @@ function PD.OnCombatLog()
                             PD.stealthAlertCooldown[sourceName] = nil
 
                             local classColor = PD.GetClassColor(enemy.class or "UNKNOWN")
-                            local msg = PD.ColorText("⚠ STEALTH ", 1, 0.5, 0) .. classColor .. sourceName .. "|r"
+                            local msg = PD.ColorText("STEALTH ", 1, 0.5, 0) .. classColor .. sourceName .. "|r"
                             if enemy.class then
                                 msg = msg .. " (" .. enemy.class
                                 if enemy.spec then
@@ -961,7 +1174,11 @@ function PD.OnCombatLog()
                             end
 
                             PD.Print(msg)
-                            PlaySound(SOUNDKIT.ALARM_CLOCK_WARNING_3 or 12867)
+                            if PD.PlayAlertSound then
+                                PD.PlayAlertSound("special", tostring(sourceGUID) .. ":stealth", 20, "Master")
+                            else
+                                PlaySound(SOUNDKIT.ALARM_CLOCK_WARNING_3 or 12867)
+                            end
                         end
                     end
                 end
@@ -969,31 +1186,39 @@ function PD.OnCombatLog()
         end
     end
 
-    if destGUID == PD.playerGUID and sourceName and sourceGUID and sourceGUID:match("^Player") then
+    -- Track damage to player with stricter checks
+    if destGUID == PD.playerGUID and sourceName and IsUsableCombatValue(sourceGUID) and sourceGUID:match("^Player") then
+        -- Do not record if the source is the player themself
         if sourceGUID == PD.playerGUID or sourceName == UnitName("player") then return end
 
+        -- Do not record if the source is in the player's party or raid
         for i = 1, GetNumGroupMembers() do
             local unit = IsInRaid() and ("raid" .. i) or ("party" .. i)
-            if UnitExists(unit) and UnitName(unit) == sourceName then return end
+            if UnitExists(unit) and PD.SafeUnitName(unit) == sourceName then return end
         end
 
+        -- Do not record if the source is friendly (same faction)
         if UnitIsFriend("player", sourceName) then return end
 
+        -- Only record if hostile (not same faction)
         local isHostile = false
         if sourceFlags then
             isHostile = bit.band(sourceFlags, COMBATLOG_OBJECT_REACTION_HOSTILE) > 0
         end
         if not isHostile then return end
 
+        -- Passed all checks, record as last damage source
         PD.lastDamageSource.name = sourceName
         PD.lastDamageSource.guid = sourceGUID
         PD.lastDamageSource.time = time()
 
+        -- EXCEPTION: In excluded zones, record enemy when attacked
         if PD.IsInExcludedZone() then
+            -- Try to get info from target if they're attacking us
             local targetUnit = nil
             for i = 1, 40 do
                 local unit = "nameplate" .. i
-                if UnitExists(unit) and UnitName(unit) == sourceName then
+                if UnitExists(unit) and PD.SafeUnitName(unit) == sourceName then
                     targetUnit = unit
                     break
                 end
@@ -1007,19 +1232,23 @@ function PD.OnCombatLog()
                 PD.UpdateNameplateText(targetUnit, true)
                 PD.Print(PD.ColorText("ATTACKED IN SAFE ZONE!", 1, 0, 0) .. " by " .. (PD.GetClassColor(class or "UNKNOWN") .. sourceName .. "|r"))
             else
+                -- Record with minimal info
                 PD.RecordEnemy(sourceName, sourceGUID, nil, nil, nil)
                 PD.Print(PD.ColorText("ATTACKED IN SAFE ZONE!", 1, 0, 0) .. " by " .. sourceName)
             end
         end
 
+        -- Track multiple attackers for gank detection
         PD.activeAttackers[sourceGUID] = { name = sourceName, time = time() }
 
+        -- Clean up old attackers (>10 seconds)
         for guid, data in pairs(PD.activeAttackers) do
             if time() - data.time > 10 then
                 PD.activeAttackers[guid] = nil
             end
         end
 
+        -- Count active attackers
         local attackerCount = 0
         local attackerNames = {}
         for guid, data in pairs(PD.activeAttackers) do
@@ -1027,11 +1256,16 @@ function PD.OnCombatLog()
             table.insert(attackerNames, data.name)
         end
 
+        -- Alert if being ganked by 2+ players
         if attackerCount >= 2 and (time() - PD.gankAlertedAt) > 30 then
             PD.gankAlertedAt = time()
             PD.Print(PD.ColorText("GANK ALERT!", 1, 0, 0) .. " " .. attackerCount .. " enemies attacking: " .. table.concat(attackerNames, ", "))
-            PlaySound(SOUNDKIT.RAID_WARNING or 8959)
-            PD.Debug("Gank detected: " .. attackerCount .. " attackers")
+            if PD.PlayAlertSound then
+                PD.PlayAlertSound("gank", "multi-attackers", 30, "Master")
+            else
+                PlaySound(SOUNDKIT.RAID_WARNING or 8959)
+            end
+            if PD.debugMode then PD.Debug("Gank detected: " .. attackerCount .. " attackers") end
         end
 
         local enemyInfo = MergeCombatLogEnemyInfo(sourceGUID, sourceName)
@@ -1043,7 +1277,9 @@ function PD.OnCombatLog()
     end
 end
 
-
+----------------------------------------------------------------------
+-- Player death handler
+----------------------------------------------------------------------
 function PD.OnPlayerDead()
     if not PD.db then return end
     PD.db.pvpRecord = PD.db.pvpRecord or {}
@@ -1052,6 +1288,7 @@ function PD.OnPlayerDead()
     local now = time()
     local killer = PD.lastDamageSource.name
 
+    -- Get player coordinates - FIX: Store normalized coordinates (0-1 range)
     local mapID, x, y = GetBestPlayerMapPoint()
     x = x or 0
     y = y or 0
@@ -1061,20 +1298,28 @@ function PD.OnPlayerDead()
     local inStructuredPvP = inInstance and (instanceType == "pvp" or instanceType == "arena")
 
     if killer and (now - PD.lastDamageSource.time) <= 5 then
+        -- VALIDATE: Only process if killer is a player (not NPC)
         local killerGUID = PD.lastDamageSource.guid
         local isPlayer = false
 
         -- Check if GUID indicates a player
-        if killerGUID then
-            isPlayer = killerGUID:match("^Player%-") or
+        if IsUsableCombatValue(killerGUID) then
+            -- Player GUIDs start with "Player-" in modern WoW or match specific patterns in Classic
+            -- Canonical GUIDs are upper-cased ("PLAYER-..."), so match case-insensitively.
+            isPlayer = string.upper(killerGUID):match("^PLAYER%-") or
                        (killerGUID:match("^0x0[0-9A-Fa-f]+") and tonumber(killerGUID:sub(5, 5), 16) == 0)
         end
 
+        -- Also check if killer is in our enemy list (which only tracks players)
         if not isPlayer and PD.recentEnemies[killer] then
             isPlayer = true
         end
 
-        local killerNormGuid = (PD.NormalizePlayerGUID and PD.NormalizePlayerGUID(killerGUID)) or killerGUID
+        -- Also check pvpRecord (only players have PvP records)
+        local killerNormGuid = nil
+        if IsUsableCombatValue(killerGUID) then
+            killerNormGuid = (PD.NormalizePlayerGUID and PD.NormalizePlayerGUID(killerGUID)) or killerGUID
+        end
         if killer and killerNormGuid and PD.guidByName then
             PD.guidByName[killer] = killerNormGuid
         end
@@ -1083,8 +1328,11 @@ function PD.OnPlayerDead()
         end
 
         if not isPlayer then
-            PD.Debug("Death by NPC ignored for gank reporting: " .. killer)
-            PD.Print(PD.ColorText("KILLED", 1, 0.5, 0) .. " by NPC: " .. killer)
+            if PD.debugMode then PD.Debug("Death by NPC ignored for gank reporting: " .. killer) end
+            PD.ChatImportant(PD.ColorText("KILLED", 1, 0.5, 0) .. " by NPC: " .. killer)
+            if PD.PlayAlertSound then
+                PD.PlayAlertSound("death", "npc-death", 0.2, "Master")
+            end
             -- Reset damage source and return early
             PD.lastDamageSource.name = nil
             PD.lastDamageSource.guid = nil
@@ -1092,7 +1340,10 @@ function PD.OnPlayerDead()
             return
         end
 
-        local recordKey = killerNormGuid or killer
+        PD.RecordCombatLogPvPOutcome(killerGUID, killer, "death", now)
+
+        -- Record death (PLAYERS ONLY) - GUID keyed, fallback to name for legacy entries
+        local recordKey = (PD.GetPvPRecordKey and PD.GetPvPRecordKey(killerGUID, killer)) or killerNormGuid or killer
         local record = PD.db.pvpRecord[recordKey]
         if not record then
             record = { killedUs = 0, weKilled = 0, reasons = {} }
@@ -1100,9 +1351,10 @@ function PD.OnPlayerDead()
         end
         record.killedUs = tonumber(record.killedUs) or 0
 
+        -- Track reason (ganked vs killed)
         local reason = "killed"
         if inStructuredPvP then
-            PD.Debug("Structured PvP death excluded from ganker metrics: " .. tostring(killer))
+            if PD.debugMode then PD.Debug("Structured PvP death excluded from ganker metrics: " .. tostring(killer)) end
         else
             record.killedUs = record.killedUs + 1
             if record.killedUs >= 2 then
@@ -1123,17 +1375,15 @@ function PD.OnPlayerDead()
             y = y
         })
 
-        -- Trim reasons to last 10
-        while #record.reasons > 10 do
-            table.remove(record.reasons)
-        end
+        -- v4.4.1 retention policy: persisted history is never capped, pruned or aged out.
 
         -- Get killer info
         local killerClass, killerSpec = nil, nil
         local killerGuid = PD.lastDamageSource.guid
-        if killerGuid and PD.playersByGUID and PD.playersByGUID[killerGuid] then
-            killerClass = PD.playersByGUID[killerGuid].class
-            killerSpec = PD.playersByGUID[killerGuid].spec
+        local killerData = killerNormGuid and PD.playersByGUID and (PD.playersByGUID[killerNormGuid] or PD.playersByGUID[killerGuid])
+        if killerData then
+            killerClass = killerData.class
+            killerSpec = killerData.spec
         elseif PD.recentEnemies and PD.recentEnemies[killer] then
             killerClass = PD.recentEnemies[killer].class
             killerSpec = PD.recentEnemies[killer].spec
@@ -1161,6 +1411,7 @@ function PD.OnPlayerDead()
             killerClass = killerClass,
             killerSpec = killerSpec,
             guid = PD.lastDamageSource.guid,
+            attribution = PD.lastDamageSource.source,  -- "deathrecap" | "probable" (ForeverAttribution.lua)
             eventType = reason == "camped" and "enemy_camped_you" or (reason == "ganked" and "enemy_ganked_you" or "enemy_killed_you"),
             zone = zone,
             mapID = mapID,
@@ -1172,10 +1423,7 @@ function PD.OnPlayerDead()
             attackerNames = attackNames,
         })
 
-        -- Trim death log
-        while #PD.db.deathLog > 100 do
-            table.remove(PD.db.deathLog)
-        end
+        -- v4.4.1 retention policy: persisted history is never capped, pruned or aged out.
 
         -- Add death marker to map
         if mapID and x and y and x > 0 and y > 0 then
@@ -1185,7 +1433,11 @@ function PD.OnPlayerDead()
             end
         end
 
-        PD.Print(PD.ColorText("KILLED", 1, 0, 0) .. " by " .. killer .. " (Total deaths: " .. record.killedUs .. ")")
+        PD.ChatImportant(PD.ColorText("KILLED", 1, 0, 0) .. " by " .. killer .. " (Total deaths: " .. record.killedUs .. ")")
+        if PD.PlayAlertSound then
+            local deathKind = (reason == "ganked" or reason == "camped") and "gank" or "death"
+            PD.PlayAlertSound(deathKind, killerGuid or killer or "death", 0.2, "Master")
+        end
         if PD.PrintPvPStats then
             PD.PrintPvPStats(killer, killerGuid, "death")
         end
@@ -1211,13 +1463,17 @@ function PD.OnPlayerDead()
             PD.ReportGank(killer, enemy, zone, x, y, record.killedUs, reason)
         end
     else
-        PD.Print(PD.ColorText("YOU DIED", 1, 0.5, 0))
+        PD.ChatImportant(PD.ColorText("YOU DIED", 1, 0.5, 0))
+        if PD.PlayAlertSound then
+            PD.PlayAlertSound("death", "unknown-death", 0.2, "Master")
+        end
     end
 
     -- Reset damage source
     PD.lastDamageSource.name = nil
     PD.lastDamageSource.guid = nil
     PD.lastDamageSource.time = 0
+    PD.lastDamageSource.source = nil
 end
 
 ----------------------------------------------------------------------
@@ -1280,7 +1536,7 @@ function PD.ReportGank(killerName, enemyData, zone, x, y, deathCount, reason)
 
     if not shouldReport then
         PD.lastGankReport[killerName] = { time = now, deathCount = deathCount, reported = false }
-        PD.Debug("Not reporting - death count: " .. deathCount .. ", time since last: " .. timeSinceLastDeath)
+        if PD.debugMode then PD.Debug("Not reporting - death count: " .. deathCount .. ", time since last: " .. timeSinceLastDeath) end
         return
     end
 
@@ -1332,7 +1588,7 @@ function PD.ReportGank(killerName, enemyData, zone, x, y, deathCount, reason)
             -- Deprecated: SendChatMessage to numbered channels is not supported in modern WoW
             -- SendChatMessage(message, "CHANNEL", nil, generalID)
             table.insert(sentTo, "General")
-            PD.Debug("Sent gank report to General: " .. reportType)
+            if PD.debugMode then PD.Debug("Sent gank report to General: " .. reportType) end
         end
 
         local defenseID = GetChannelName("LocalDefense")
@@ -1340,7 +1596,7 @@ function PD.ReportGank(killerName, enemyData, zone, x, y, deathCount, reason)
             -- Deprecated: SendChatMessage to numbered channels is not supported in modern WoW
             -- SendChatMessage(message, "CHANNEL", nil, defenseID)
             table.insert(sentTo, "LocalDefense")
-            PD.Debug("Sent gank report to LocalDefense: " .. reportType)
+            if PD.debugMode then PD.Debug("Sent gank report to LocalDefense: " .. reportType) end
         end
 
         local worldDefenseID = GetChannelName("WorldDefense")
@@ -1348,7 +1604,7 @@ function PD.ReportGank(killerName, enemyData, zone, x, y, deathCount, reason)
             -- Deprecated: SendChatMessage to numbered channels is not supported in modern WoW
             -- SendChatMessage(message, "CHANNEL", nil, worldDefenseID)
             table.insert(sentTo, "WorldDefense")
-            PD.Debug("Sent gank report to WorldDefense: " .. reportType)
+            if PD.debugMode then PD.Debug("Sent gank report to WorldDefense: " .. reportType) end
         end
     end
 
@@ -1363,3 +1619,6 @@ function PD.ReportGank(killerName, enemyData, zone, x, y, deathCount, reason)
 end
 
 -- Custom alert for tracked enemies is now handled inside PD.OnCombatLog where sourceName is in scope
+
+-- v4.3.7: load marker (last line; missing in /pd selftest = this file stopped with an error)
+do local pd = _G.PlayerDetector; if pd and pd.MarkFileLoaded then pd.MarkFileLoaded("Combat.lua") end end

@@ -1,5 +1,5 @@
 ----------------------------------------------------------------------
--- PlayerDetector v4.1 - Kill Notification
+-- PlayerDetector v4.3.2 - Kill Notification
 -- In-game notification when player gets a kill
 ----------------------------------------------------------------------
 
@@ -7,75 +7,44 @@ local PD = _G.PlayerDetector
 if not PD then error("PlayerDetector core not loaded before KillNotification.lua!") end
 
 ----------------------------------------------------------------------
--- Kill Notification Frame
+-- Kill banner (v4.3.2): a slim line in the top alert banner (Banner.lua)
+-- instead of the old 400x150 box in the middle of the screen.
 ----------------------------------------------------------------------
 PD.killNotificationFrame = nil
 PD.killStreak = 0
 PD.lastKillTime = 0
 local STREAK_TIMEOUT = 30  -- 30 seconds between kills to maintain streak
 
-----------------------------------------------------------------------
--- Create kill notification frame
-----------------------------------------------------------------------
-local function CreateKillNotificationFrame()
-    if PD.killNotificationFrame then return PD.killNotificationFrame end
+local STREAK_NAMES = { [2] = "DOUBLE KILL", [3] = "TRIPLE KILL", [4] = "QUADRA KILL" }
 
-    local frame = CreateFrame("Frame", "PDKillNotification", UIParent)
-    frame:SetSize(400, 150)
-    frame:SetPoint("TOP", UIParent, "TOP", 0, -150)
-    frame:SetFrameStrata("HIGH")
-    frame:SetAlpha(0)
-    frame:Hide()
-
-    -- Background
-    frame.bg = frame:CreateTexture(nil, "BACKGROUND")
-    frame.bg:SetAllPoints()
-    frame.bg:SetColorTexture(0, 0, 0, 0.8)
-
-    -- Border
-    frame.border = frame:CreateTexture(nil, "BORDER")
-    frame.border:SetPoint("TOPLEFT", -2, 2)
-    frame.border:SetPoint("BOTTOMRIGHT", 2, -2)
-    frame.border:SetColorTexture(0, 1, 0, 1)
-
-    -- Title
-    frame.title = frame:CreateFontString(nil, "OVERLAY", "GameFontNormalHuge")
-    frame.title:SetPoint("TOP", 0, -10)
-    frame.title:SetText("|cff00ff00ENEMY SLAIN|r")
-
-    -- Enemy name
-    frame.enemyName = frame:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
-    frame.enemyName:SetPoint("TOP", frame.title, "BOTTOM", 0, -5)
-
-    -- Enemy info (class/spec/level)
-    frame.enemyInfo = frame:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-    frame.enemyInfo:SetPoint("TOP", frame.enemyName, "BOTTOM", 0, -3)
-
-    -- Streak text
-    frame.streakText = frame:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
-    frame.streakText:SetPoint("TOP", frame.enemyInfo, "BOTTOM", 0, -8)
-
-    -- PvP stats
-    frame.pvpStats = frame:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-    frame.pvpStats:SetPoint("TOP", frame.streakText, "BOTTOM", 0, -5)
-
-    -- Location
-    frame.location = frame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    frame.location:SetPoint("BOTTOM", 0, 10)
-    frame.location:SetTextColor(0.7, 0.7, 0.7)
-
-    PD.killNotificationFrame = frame
-    return frame
+-- Builds the banner line; returned for tests.
+function PD.BuildKillBanner(enemyName, enemyClass, enemySpec, enemyLevel, enemyGuid, streak)
+    local classColor = enemyClass and PD.GetClassColor(enemyClass) or "|cffffffff"
+    local parts = { classColor .. tostring(enemyName or "Unknown") .. "|r" }
+    local info = {}
+    if enemyLevel then info[#info + 1] = "lvl " .. tostring(enemyLevel) end
+    if enemySpec and enemySpec ~= "Unknown" then info[#info + 1] = enemySpec end
+    if enemyClass then info[#info + 1] = string.upper(string.sub(enemyClass, 1, 1)) .. string.lower(string.sub(enemyClass, 2)) end
+    if #info > 0 then parts[#parts + 1] = "|cffcccccc" .. table.concat(info, " ") .. "|r" end
+    local rec = PD.GetPvPRecordByGuidOrName and PD.GetPvPRecordByGuidOrName(enemyGuid, enemyName)
+    local tags = {}
+    if rec and (tonumber(rec.killedUs) or 0) > 0 then tags[#tags + 1] = "|cff40ff40REVENGE|r" end
+    if PD.KOSGet and PD.KOSGet(enemyName, enemyGuid) then tags[#tags + 1] = "|cffff2020KOS|r" end
+    if #tags > 0 then parts[#parts + 1] = table.concat(tags, " ") end
+    if rec then
+        parts[#parts + 1] = string.format("|cffaaaaaa%dk/%dd|r", tonumber(rec.weKilled) or 0, tonumber(rec.killedUs) or 0)
+    end
+    local tag, color = "ENEMY SLAIN", { 0.2, 1, 0.2 }
+    streak = streak or 1
+    if streak >= 5 then
+        tag, color = "KILLING SPREE x" .. streak, { 1, 0.1, 0.1 }
+    elseif streak > 1 then
+        tag, color = STREAK_NAMES[streak], streak >= 3 and { 1, 0.55, 0 } or { 1, 0.85, 0 }
+    end
+    return tag, table.concat(parts, "  "), color
 end
 
-----------------------------------------------------------------------
--- Show kill notification
-----------------------------------------------------------------------
 function PD.ShowKillNotification(enemyName, enemyClass, enemySpec, enemyLevel, enemyGuid)
-    local frame = CreateKillNotificationFrame()
-    if not frame then return end
-
-    -- Update kill streak
     local now = GetTime()
     if now - PD.lastKillTime <= STREAK_TIMEOUT then
         PD.killStreak = PD.killStreak + 1
@@ -84,133 +53,18 @@ function PD.ShowKillNotification(enemyName, enemyClass, enemySpec, enemyLevel, e
     end
     PD.lastKillTime = now
 
-    -- Set enemy name with class color
-    local classColor = "|cffffffff"
-    if enemyClass then
-        classColor = PD.GetClassColor(enemyClass)
-    end
-    frame.enemyName:SetText(classColor .. (enemyName or "Unknown") .. "|r")
-
-    -- Set enemy info
-    local infoText = ""
-    if enemyLevel then
-        infoText = "Level " .. enemyLevel .. " "
-    end
-    if enemyClass then
-        infoText = infoText .. enemyClass
-    end
-    if enemySpec then
-        infoText = infoText .. " (" .. enemySpec .. ")"
-    end
-    frame.enemyInfo:SetText(infoText)
-
-    -- Streak display
-    if PD.killStreak > 1 then
-        local streakColor = "|cffffcc00"  -- Yellow
-        if PD.killStreak >= 5 then
-            streakColor = "|cffff0000"  -- Red for 5+
-        elseif PD.killStreak >= 3 then
-            streakColor = "|cffff8800"  -- Orange for 3+
-        end
-
-        local streakText = ""
-        if PD.killStreak == 2 then
-            streakText = "DOUBLE KILL"
-        elseif PD.killStreak == 3 then
-            streakText = "TRIPLE KILL"
-        elseif PD.killStreak == 4 then
-            streakText = "QUADRA KILL"
-        elseif PD.killStreak >= 5 then
-            streakText = "KILLING SPREE - " .. PD.killStreak .. " KILLS"
-        end
-
-        frame.streakText:SetText(streakColor .. streakText .. "|r")
-        frame.streakText:Show()
-
-        -- Extra glow for streaks
-        frame.glow:SetAlpha(0.5)
-        frame.border:SetColorTexture(1, 0.8, 0, 1)  -- Gold border
-    else
-        frame.streakText:Hide()
-        frame.glow:SetAlpha(0)
-        frame.border:SetColorTexture(0, 1, 0, 1)  -- Green border
+    local tag, text, color = PD.BuildKillBanner(enemyName, enemyClass, enemySpec, enemyLevel, enemyGuid, PD.killStreak)
+    if PD.ShowBanner then
+        PD.ShowBanner({
+            tag = tag, text = text, color = color,
+            icon = PD.BANNER_ICONS and PD.BANNER_ICONS.kill,
+            duration = PD.killStreak >= 3 and 6 or 4,
+        })
     end
 
-    -- PvP stats
-    local pvpRecord = PD.GetPvPRecordByGuidOrName and PD.GetPvPRecordByGuidOrName(enemyGuid, enemyName)
-
-    if pvpRecord then
-        local kills = pvpRecord.weKilled or 0
-        local deaths = pvpRecord.killedUs or 0
-        local kd = deaths > 0 and string.format("%.2f", kills / deaths) or kills
-
-        local kdColor = "|cff00ff00"  -- Green
-        if kills < deaths then
-            kdColor = "|cffff0000"  -- Red if losing
-        elseif kills == deaths then
-            kdColor = "|cffffcc00"  -- Yellow if even
-        end
-
-        frame.pvpStats:SetText(string.format(
-            "|cffffff00Record vs %s:|r %d kills - %d deaths (K/D: %s%s|r)",
-            enemyName,
-            kills,
-            deaths,
-            kdColor,
-            kd
-        ))
-        frame.pvpStats:Show()
-    else
-        frame.pvpStats:Hide()
+    if PD.PlayAlertSound then
+        PD.PlayAlertSound("kill", tostring(enemyGuid or enemyName or "kill") .. ":" .. tostring(PD.killStreak), 0.2, "Master")
     end
-
-    -- Location
-    local zone = GetZoneText() or "Unknown"
-    local subzone = GetSubZoneText() or ""
-    local locationText = zone
-    if subzone ~= "" and subzone ~= zone then
-        locationText = zone .. " (" .. subzone .. ")"
-    end
-    frame.location:SetText(locationText)
-
-    -- Show animation
-    frame:Show()
-    UIFrameFadeIn(frame, 0.3, 0, 1)
-
-    -- Pulse the border for streaks
-    if PD.killStreak > 1 then
-        local pulseCount = 0
-        local pulseTimer
-        pulseTimer = C_Timer.NewTicker(0.5, function()
-            if not pulseTimer then return end
-            pulseCount = pulseCount + 1
-            if pulseCount >= 6 then
-                pulseTimer:Cancel()
-            end
-        end)
-    end
-
-    -- Play sound
-    if PD.killStreak == 1 then
-        PlaySound(SOUNDKIT.UI_RAID_BOSS_BANNER_LOOT)
-    elseif PD.killStreak == 2 then
-        PlaySound(SOUNDKIT.RAID_WARNING)
-    elseif PD.killStreak >= 3 then
-        PlaySound(SOUNDKIT.ALARM_CLOCK_WARNING_3)
-    end
-
-    -- Hide after 5 seconds (longer for streaks)
-    local displayTime = PD.killStreak >= 3 and 7 or 5
-    C_Timer.After(displayTime, function()
-        if frame then
-            UIFrameFadeOut(frame, 0.5, 1, 0)
-            C_Timer.After(0.5, function()
-                if frame then
-                    frame:Hide()
-                end
-            end)
-        end
-    end)
 end
 
 ----------------------------------------------------------------------
@@ -241,5 +95,8 @@ function PD.AnnouncePvPKill(enemyName, enemyClass, enemySpec)
         message = message .. " " .. streakColor .. "[" .. PD.killStreak .. " kill streak!]|r"
     end
 
-    PD.Print(message)
+    PD.ChatImportant(message)
 end
+
+-- v4.3.7: load marker (last line; missing in /pd selftest = this file stopped with an error)
+do local pd = _G.PlayerDetector; if pd and pd.MarkFileLoaded then pd.MarkFileLoaded("KillNotification.lua") end end

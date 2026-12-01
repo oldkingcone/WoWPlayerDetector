@@ -1,5 +1,5 @@
 ----------------------------------------------------------------------
--- PlayerDetector v4.0 - Highlight
+-- PlayerDetector v4.3.7 - Highlight
 -- Nameplate highlighting and class/spec text display
 ----------------------------------------------------------------------
 
@@ -12,6 +12,374 @@ local TRAIL_DURATION = 1.2
 local TRAIL_MIN_MOVE = 4
 local TARGET_LOCATOR_RADIUS = 120
 local UnitFacingFn = rawget(_G, "UnitFacing")
+local BOX_GAP = 5
+
+-- v4.3.2: shared-KOS players get their own badge / card tag.
+function PD.IsSharedKOSName(name)
+    if not name or not PD.SharedKOSGet or not (PD.GetSetting and PD.GetSetting("receiveSharedKOS")) then return false end
+    local ok, e, n = pcall(PD.SharedKOSGet, name)
+    return ok and e ~= nil and (n or 0) > 0 or false
+end
+
+-- v4.3.2: sizes the badge art behind the priority label to fit its text.
+function PD.SetHighlightBadge(frame, texture)
+    local badge = frame and frame._priorityBadge
+    if not badge then return end
+    if not texture then badge:Hide(); return end
+    badge:SetTexture(texture)
+    local w = frame._priorityText and frame._priorityText.GetStringWidth and frame._priorityText:GetStringWidth() or 0
+    if type(w) ~= "number" or w <= 0 then w = 80 end
+    badge:SetSize(math.floor(w + 28), 24)
+    badge:Show()
+end
+
+----------------------------------------------------------------------
+-- v4.3.2: nameplate decorations live on one UIParent-level layer and are
+-- only ANCHORED to their nameplate (not parented to it), so they never grow
+-- the plate's bounds (the old plate-push / drift bug). Every show re-anchors
+-- from scratch: ClearAllPoints + one fixed SetPoint.
+--
+-- v4.3.6 (live fix): on the Midnight-era client SetPoint() is a
+-- "CheckAllowInheritForbiddenLayoutAspects" call. Blizzard's own comments
+-- (Blizzard_SharedXMLBase/ForbiddenAspectTemplates.xml,
+-- Blizzard_AuraContainer/Blizzard_CustomAuraContainer.lua) say a tainted
+-- frame can NOT anchor to a region carrying the UntrustedLayoutScriptExecution
+-- forbidden aspect unless it inherited DisableUntrustedLayoutScriptsTemplate
+-- at creation ("we don't allow implicit inheritance of forbidden aspects
+-- through SetParent / SetPoint calls"). The SetPoint error aborted
+-- ShowHighlight before frame:Show(), silently with script errors off.
+-- So: every overlay frame is created from that template when the client has
+-- it, every SetPoint to a plate is pcall'd, and a refused anchor falls back to
+-- parenting the box to the plate (the pre-4.3.2 way, which did draw).
+----------------------------------------------------------------------
+local LAYOUT_OPT_IN_TEMPLATE = "DisableUntrustedLayoutScriptsTemplate"
+PD.boxStats = PD.boxStats or { anchorFailures = 0, plateFallbacks = 0, refused = 0 }
+
+local function IsSecret(v)
+    return issecretvalue ~= nil and issecretvalue(v) == true
+end
+local function Usable(v) return not IsSecret(v) and v ~= nil end
+PD.IsUsableValue = Usable
+
+-- true / false, or nil + "secret" | "error" | "missing" (never a secret, never throws)
+function PD.SafeUnitBool(fn, ...)
+    if type(fn) ~= "function" then return nil, "missing" end
+    local ok, v = pcall(fn, ...)
+    if not ok then return nil, "error" end
+    if IsSecret(v) then return nil, "secret" end
+    return v and true or false
+end
+local SafeBool = PD.SafeUnitBool
+
+----------------------------------------------------------------------
+-- v4.4.1: box animations are shared-driver jobs (Driver.lua) with the box frame as argument.
+-- A job cancels itself when its box is hidden, exactly like the old per-box C_Timer tickers.
+----------------------------------------------------------------------
+local function CancelField(frame, field)
+    local t = frame[field]
+    if t then t:Cancel(); frame[field] = nil end
+end
+local function SetBorderAlpha(frame, alpha)
+    local b = frame._borders
+    b[1]:SetAlpha(alpha); b[2]:SetAlpha(alpha); b[3]:SetAlpha(alpha); b[4]:SetAlpha(alpha)
+end
+function PD.HighlightStealthPulseTick(frame)
+    if not frame:IsShown() then CancelField(frame, "_stealthPulse"); return end
+    frame._pulseState = (frame._pulseState or 0) + 0.1
+    SetBorderAlpha(frame, 0.5 + 0.5 * math.sin(frame._pulseState * 3))
+end
+function PD.HighlightFlashTick(frame)
+    if not frame:IsShown() then CancelField(frame, "_flashTicker"); return end
+    frame._flashState = not frame._flashState
+    SetBorderAlpha(frame, frame._flashState and 1 or 0.3)
+end
+function PD.HighlightSkullPulseTick(frame)
+    if not frame._skullIcon:IsShown() then CancelField(frame, "_skullPulse"); return end
+    frame._skullState = (frame._skullState or 0) + 0.15
+    local scale = 1.0 + 0.2 * math.sin(frame._skullState * 4)
+    frame._skullIcon:SetSize(24 * scale, 24 * scale)
+end
+function PD.HighlightGankFillTick(frame)
+    if not frame:IsShown() then CancelField(frame, "_gankFlashTicker"); return end
+    frame._gankFlash = not frame._gankFlash
+    if frame._gankFlash then frame._fill:SetColorTexture(1, 0, 0, 0) else frame._fill:SetColorTexture(1, 1, 0, 0) end
+end
+function PD.HighlightDetectorPulseTick(frame)
+    if not frame:IsShown() then return end
+    frame:SetAlpha(0.45 + (0.45 * math.abs(math.sin(GetTime() * 6))))
+end
+
+-- Frame:IsForbidden() returns a real boolean; anything else (error, secret) is "not forbidden".
+function PD.IsForbiddenFrame(f)
+    if not f or type(f.IsForbidden) ~= "function" then return false end
+    local ok, v = pcall(f.IsForbidden, f)
+    return ok and v == true
+end
+
+function PD.GetOverlayTemplate()
+    if PD._overlayTemplate == nil then
+        local t = false
+        if C_XMLUtil and C_XMLUtil.GetTemplateInfo then
+            local ok, info = pcall(C_XMLUtil.GetTemplateInfo, LAYOUT_OPT_IN_TEMPLATE)
+            if ok and info then t = LAYOUT_OPT_IN_TEMPLATE end
+        end
+        PD._overlayTemplate = t
+    end
+    return PD._overlayTemplate or nil
+end
+
+-- Frames that anchor to nameplates are created through here.
+function PD.CreateOverlayFrame(parent, name, kind)
+    local t = PD.GetOverlayTemplate()
+    if t then
+        local ok, f = pcall(CreateFrame, kind or "Frame", name, parent, t)
+        if ok and f then
+            f._pdLayoutOptIn = true
+            return f
+        end
+        PD.boxStats.templateError = tostring(f)
+    end
+    return CreateFrame(kind or "Frame", name, parent)
+end
+
+function PD.GetHighlightLayer()
+    local layer = PD.highlightLayer
+    if not layer then
+        layer = PD.CreateOverlayFrame(UIParent, "PDHighlightLayer")
+        layer:SetAllPoints(UIParent)
+        layer:SetFrameStrata("BACKGROUND")
+        PD.highlightLayer = layer
+    end
+    if not layer:IsShown() then layer:Show() end
+    if layer.GetAlpha and layer:GetAlpha() < 1 then layer:SetAlpha(1) end
+    return layer
+end
+
+-- Returns true when the frame is placed; false + reason when the client
+-- refused both the overlay anchor and the plate-parent fallback.
+function PD.AnchorToNameplate(frame, nameplate, point, relPoint, x, y)
+    frame:ClearAllPoints()
+    local ok, err = pcall(frame.SetPoint, frame, point, nameplate, relPoint, x or 0, y or 0)
+    if ok then
+        frame._anchorPlate = nameplate
+        frame._anchorMode = frame._anchorMode or "overlay"
+        return true
+    end
+    PD.boxStats.anchorFailures = PD.boxStats.anchorFailures + 1
+    PD.boxStats.lastAnchorError = tostring(err)
+    -- Fallback: parent to the plate (children inherit its aspects by hierarchy).
+    local ok2, err2 = pcall(frame.SetParent, frame, nameplate)
+    if ok2 then
+        frame:ClearAllPoints()
+        ok2, err2 = pcall(frame.SetPoint, frame, point, nameplate, relPoint, x or 0, y or 0)
+    end
+    if ok2 then
+        PD.boxStats.plateFallbacks = PD.boxStats.plateFallbacks + 1
+        frame._anchorPlate = nameplate
+        frame._anchorMode = "plate"
+        return true
+    end
+    PD.boxStats.refused = PD.boxStats.refused + 1
+    PD.boxStats.lastPlateError = tostring(err2)
+    frame:Hide()
+    return false, "anchor refused: " .. tostring(err2 or err)
+end
+
+-- /pd debug boxes: per-unit reasons (throttled per unit).
+-- v4.4.1: both tables are transient and bounded (reasons can carry error text).
+local lastBoxNote, lastBoxNoteN = {}, 0
+local reasonN = 0
+local REASON_MAX = 64
+function PD.BoxDebugNote(unit, reason)
+    PD.boxStats.lastReason = reason
+    local reasons = PD.boxStats.reasons
+    if not reasons then reasons = {}; PD.boxStats.reasons = reasons; reasonN = 0 end
+    local c = reasons[reason]
+    if c then
+        reasons[reason] = c + 1
+    elseif reasonN < REASON_MAX then
+        reasons[reason] = 1
+        reasonN = reasonN + 1
+    else
+        reasons["(other)"] = (reasons["(other)"] or 0) + 1
+    end
+    if not PD.debugBoxes then return end
+    local key = tostring(unit) .. reason
+    local now = GetTime and GetTime() or 0
+    if lastBoxNote[key] and now - lastBoxNote[key] < 5 then return end
+    if not lastBoxNote[key] then
+        lastBoxNoteN = lastBoxNoteN + 1
+        if lastBoxNoteN > 128 then wipe(lastBoxNote); lastBoxNoteN = 1 end
+    end
+    lastBoxNote[key] = now
+    PD.Print("|cffffcc00boxes|r " .. tostring(unit) .. ": " .. reason)
+end
+local BoxNote = PD.BoxDebugNote
+
+-- Minimal box (borders only) for enemies whose name/GUID are secret values:
+-- the box is the core feature and needs no identity.
+PD.plainBoxes = PD.plainBoxes or {}
+PD.boxByUnit = PD.boxByUnit or {}
+----------------------------------------------------------------------
+-- v4.4.0: target emphasis (visual only) + live tags on a box
+----------------------------------------------------------------------
+function PD.IsUnitCurrentTarget(unit)
+    if not unit then return false end
+    if not SafeBool(UnitExists, "target") then return false end
+    local same = SafeBool(UnitIsUnit, unit, "target")
+    if same ~= nil then return same and true or false end
+    local a = PD.SafeUnitGUID and PD.SafeUnitGUID(unit)
+    local b = PD.SafeUnitGUID and PD.SafeUnitGUID("target")
+    return (a and b and a == b) and true or false
+end
+
+PD.EMPHASIS_LEVEL = { normal = 10, target = 30 }
+function PD.ApplyTargetEmphasis(frame, isTarget)
+    if not frame or not frame._borders then return end
+    isTarget = isTarget and true or false
+    frame._isTarget = isTarget
+    local bw = (PD.GetBorderWidth and PD.GetBorderWidth()) or 4
+    local w = isTarget and (bw + 2) or bw
+    local b = frame._borders
+    if b[1] then b[1]:SetHeight(w) end
+    if b[2] then b[2]:SetHeight(w) end
+    if b[3] then b[3]:SetWidth(w) end
+    if b[4] then b[4]:SetWidth(w) end
+    frame:SetFrameLevel(isTarget and PD.EMPHASIS_LEVEL.target or PD.EMPHASIS_LEVEL.normal)
+    -- brighter: a white outline just outside the box, only on the target
+    if isTarget and not frame._emph then
+        frame._emph = {}
+        local specs = {
+            { "BOTTOMLEFT", "TOPLEFT", "BOTTOMRIGHT", "TOPRIGHT", nil, 2 },
+            { "TOPLEFT", "BOTTOMLEFT", "TOPRIGHT", "BOTTOMRIGHT", nil, 2 },
+            { "TOPRIGHT", "TOPLEFT", "BOTTOMRIGHT", "BOTTOMLEFT", 2, nil },
+            { "TOPLEFT", "TOPRIGHT", "BOTTOMLEFT", "BOTTOMRIGHT", 2, nil },
+        }
+        for i, sp in ipairs(specs) do
+            local t = frame:CreateTexture(nil, "OVERLAY")
+            t:SetPoint(sp[1], frame, sp[2], 0, 0)
+            t:SetPoint(sp[3], frame, sp[4], 0, 0)
+            if sp[5] then t:SetWidth(sp[5]) end
+            if sp[6] then t:SetHeight(sp[6]) end
+            frame._emph[i] = t
+        end
+    end
+    if frame._emph then
+        local tc = PD.GetColor and PD.GetColor("target")   -- v4.5.0: Colors tab
+        for _, t in ipairs(frame._emph) do
+            if isTarget then
+                if tc then t:SetColorTexture(tc[1], tc[2], tc[3], tc[4] or 0.9) else t:SetColorTexture(1, 1, 1, 0.9) end
+                t:Show()
+            else
+                t:Hide()
+            end
+        end
+    end
+end
+
+-- Re-apply emphasis to the box of one unit (target change, resync).
+function PD.ApplyBoxEmphasisForUnit(unit)
+    local f = PD.boxByUnit and PD.boxByUnit[unit]
+    if f then PD.ApplyTargetEmphasis(f, PD.IsUnitCurrentTarget(unit)) end
+end
+
+-- Small live tag line inside the top of a box ("ON YOU  DEFENDING  REZZING").
+function PD.BoxSetLiveTags(frame, text)
+    if not frame then return end
+    if not frame._pdLiveTag then
+        if not text or text == "" then return end
+        local fs = frame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+        fs:SetPoint("TOP", frame, "TOP", 0, -((frame._borderSize or 4) + 4))
+        frame._pdLiveTag = fs
+    end
+    frame._pdLiveTag:SetText(text or "")
+    if text and text ~= "" then frame._pdLiveTag:Show() else frame._pdLiveTag:Hide() end
+end
+
+function PD.ShowPlainBox(unit, nameplate, why, noCard)
+    local f = PD.plainBoxes[nameplate]
+    if not f then
+        f = PD.CreateOverlayFrame(PD.GetHighlightLayer())
+        f:SetFrameStrata("BACKGROUND")
+        f:SetFrameLevel(10)
+        f._borders = {}
+        f._pdPlain = true   -- v4.4.1: the box refresh pass skips plain boxes
+        local bw = PD.GetBorderWidth and PD.GetBorderWidth() or 3
+        local specs = {
+            { "TOPLEFT", "TOPRIGHT", nil, bw }, { "BOTTOMLEFT", "BOTTOMRIGHT", nil, bw },
+            { "TOPLEFT", "BOTTOMLEFT", bw, nil }, { "TOPRIGHT", "BOTTOMRIGHT", bw, nil },
+        }
+        for i, sp in ipairs(specs) do
+            local t = f:CreateTexture(nil, "ARTWORK")
+            t:SetColorTexture(1, 0, 0, 1)
+            t:SetPoint(sp[1], f, sp[1], 0, 0)
+            t:SetPoint(sp[2], f, sp[2], 0, 0)
+            if sp[3] then t:SetWidth(sp[3]) end
+            if sp[4] then t:SetHeight(sp[4]) end
+            f._borders[i] = t
+        end
+        PD.plainBoxes[nameplate] = f
+    end
+    local full = PD.highlightFrames and PD.highlightFrames[nameplate]
+    if full and full ~= f then full:Hide() end
+    local w, h = 80, 110
+    if PD.GetRaceDimensions then w, h = PD.GetRaceDimensions("Unknown") end
+    f:SetSize(w, h)
+    local colors = PD.GetHighlightColors and PD.GetHighlightColors()
+    local c = colors and colors.normal
+    if type(c) == "table" and c[1] then
+        for _, t in ipairs(f._borders) do t:SetColorTexture(c[1], c[2], c[3], c[4] or 1) end
+    end
+    local ok, err = PD.AnchorToNameplate(f, nameplate, "TOP", "BOTTOM", 0, -BOX_GAP)
+    if not ok then BoxNote(unit, err); return false end
+    f:Show()
+    f:SetAlpha(PD.BoxAlpha and PD.BoxAlpha() or 1)
+    f._unit = unit
+    PD.boxByUnit[unit] = f
+    f._cardKey = "unit:" .. tostring(unit)
+    pcall(PD.ApplyTargetEmphasis, f, PD.IsUnitCurrentTarget(unit))
+    if PD.LiveRefreshUnitTags then pcall(PD.LiveRefreshUnitTags, unit) end
+    BoxNote(unit, "DRAWN plain box (" .. tostring(why) .. ", mode " .. tostring(f._anchorMode) .. ")")
+    -- v4.3.7: the card stack gets an anonymous card too (it used to be fed
+    -- only from the full, identity-based box path). v4.4.0: not for the fast
+    -- first-frame box (noCard), which the full box replaces a moment later.
+    if PD.CardStackUpdate and not noCard then
+        local okL, lvl = pcall(UnitLevel, unit)
+        if not okL or not Usable(lvl) then lvl = nil end
+        pcall(PD.CardStackUpdate, "unit:" .. tostring(unit), {
+            name = "Enemy player", level = lvl, anonymous = true, threatScore = 0,
+            threatLine = "|cffaaaaaaidentity hidden by the client|r", gearLine = "", tags = {},
+        })
+    end
+    return true
+end
+
+-- CheckInteractDistance is restricted for addons in combat; never let it throw
+-- half-way through a highlight update.
+local function InInspectRange(unit)
+    if not unit or not CheckInteractDistance then return false end
+    if InCombatLockdown and InCombatLockdown() then return false end
+    local ok, near = pcall(CheckInteractDistance, unit, 1)
+    return ok and near == true
+end
+PD.InInspectRange = InInspectRange
+
+-- Honest gear-scan status instead of a perpetual "Scanning Gear...".
+local function InspectStatusText(guid, unit, inspectAllowedHere)
+    local cur = PD.currentInspect
+    if cur and cur.guid == guid then return "iLvl: inspecting..." end
+    local retryAt = PD.inspectFailureBackoff and PD.inspectFailureBackoff[guid]
+    if retryAt and time() < retryAt then return "iLvl: n/a (inspect failed, will retry)" end
+    if inspectAllowedHere == false then return "iLvl: not scanned in this zone" end
+    if InCombatLockdown and InCombatLockdown() then return "iLvl: n/a (in combat)" end
+    if CanInspect and unit then
+        local ok, can = pcall(CanInspect, unit)
+        if ok and can == false then return "iLvl: n/a (can't inspect)" end
+    end
+    if unit and not InInspectRange(unit) then return "iLvl: n/a (out of inspect range)" end
+    return "iLvl: not scanned yet"
+end
+PD.InspectStatusText = InspectStatusText
 
 local function CalcAngle(dx, dy)
     if math.atan2 then
@@ -38,12 +406,12 @@ end
 
 local function GetFrameCenterSafe(frame)
     if not frame then return nil, nil end
-    if frame.IsForbidden and frame:IsForbidden() then
+    if PD.IsForbiddenFrame(frame) then
         return nil, nil
     end
 
     local ok, x, y = pcall(frame.GetCenter, frame)
-    if not ok then
+    if not ok or IsSecret(x) or IsSecret(y) then
         return nil, nil
     end
     return x, y
@@ -71,7 +439,7 @@ local function AcquireTrailSegment(frame)
     end
 
     segment = frame:CreateTexture(nil, "OVERLAY")
-    segment:SetTexture("Interface\\Buttons\\WHITE8X8")
+    segment:SetTexture("Interface\\AddOns\\PlayerDetector\\Media\\White8")
     segment:SetBlendMode("ADD")
     segment:SetSize(10, 10)
     segment:Show()
@@ -89,11 +457,13 @@ local function ReleaseTrailSegment(frame, index)
     table.insert(frame._trailPool, segment)
 end
 
+-- v4.4.1: all box trails share ONE driver job (sleeps when no box has a trail)
+PD.trailFrames = PD.trailFrames or {}
 local function ClearTrail(frame)
     if not frame then return end
-    if frame._trailTicker then
-        frame._trailTicker:Cancel()
-        frame._trailTicker = nil
+    if frame._trailOn then
+        frame._trailOn = nil
+        PD.trailFrames[frame] = nil
     end
 
     if not frame._trailSegments then return end
@@ -111,7 +481,7 @@ end
 
 local function StartTrail(frame, unit)
     if not frame then return end
-    if frame._trailTicker then return end
+    if frame._trailOn then return end
     if PD.IsInSanctuaryZone and PD.IsInSanctuaryZone() then return end
 
     EnsureTrailStorage(frame)
@@ -119,7 +489,31 @@ local function StartTrail(frame, unit)
     frame._lastWorldX = nil
     frame._lastWorldY = nil
 
-    frame._trailTicker = C_Timer.NewTicker(TRAIL_INTERVAL, function()
+    frame._trailOn = true
+    PD.trailFrames[frame] = true
+    if PD.trailJob and not PD.trailJob:IsCancelled() then
+        PD.trailJob:Resume()
+    else
+        PD.trailJob = PD.DriverEvery("box trails", TRAIL_INTERVAL, PD.HighlightTrailsTick)
+    end
+end
+function PD.HighlightTrailsTick()
+    local any = false
+    for frame in pairs(PD.trailFrames) do
+        any = true
+        PD.HighlightTrailTick(frame)
+    end
+    if not any then return PD.DRIVER_SLEEP end
+end
+function PD.HighlightTrailCount()
+    local n = 0
+    for _ in pairs(PD.trailFrames) do n = n + 1 end
+    return n
+end
+
+local DEFAULT_TRAIL_COLOR = { 1, 0.2, 0.2 }
+local STEALTH_FALLBACK = { 0.8, 0, 1, 1 }
+function PD.HighlightTrailTick(frame)
         if not frame:IsShown() then
             ClearTrail(frame)
             return
@@ -167,7 +561,7 @@ local function StartTrail(frame, unit)
 
         if shouldSpawn then
             local seg = AcquireTrailSegment(frame)
-            local c = frame._trailColor or {1, 0.2, 0.2}
+            local c = frame._trailColor or DEFAULT_TRAIL_COLOR
             seg:SetVertexColor(c[1], c[2], c[3], 0.38)
             seg:ClearAllPoints()
             seg:SetPoint("CENTER", frame, "CENTER", -dirX * 14, -dirY * 14)
@@ -188,13 +582,12 @@ local function StartTrail(frame, unit)
                 if progress >= 1 then
                     ReleaseTrailSegment(frame, i)
                 else
-                    local c = frame._trailColor or {1, 0.2, 0.2}
+                    local c = frame._trailColor or DEFAULT_TRAIL_COLOR
                     seg:SetVertexColor(c[1], c[2], c[3], 0.38 * (1 - progress))
                     seg:SetScale(1 + (0.35 * progress))
                 end
             end
         end
-    end)
 end
 
 local function UpdateFacingIndicator(frame, unit)
@@ -204,7 +597,7 @@ local function UpdateFacingIndicator(frame, unit)
         return
     end
 
-    local isCurrentTarget = UnitIsUnit and UnitIsUnit(unit, "target")
+    local isCurrentTarget = SafeBool(UnitIsUnit, unit, "target")
     if not isCurrentTarget then
         frame._facingArrow:Hide()
         return
@@ -229,7 +622,7 @@ local function UpdateTargetLocator(frame, unit, enemyName)
         return
     end
 
-    local isTargetingPlayer = UnitExists(unit .. "target") and UnitIsUnit(unit .. "target", "player")
+    local isTargetingPlayer = UnitExists(unit .. "target") and SafeBool(UnitIsUnit, unit .. "target", "player")
     if not isTargetingPlayer then
         frame._targetLocatorArrow:Hide()
         frame._targetingYouText:Hide()
@@ -273,186 +666,47 @@ local function UpdateTargetLocator(frame, unit, enemyName)
 end
 
 ----------------------------------------------------------------------
--- Coroutine-based highlight data updater (parallel worker)
--- OPTIMIZED: Batch processing, early exit, zombie prevention
+-- v4.4.1: box data refresh. The 12 coroutine workers (which also walked
+-- every saved gear record each second) are replaced by one round-robin pass:
+-- each call refreshes the shown boxes of the next few nameplate tokens, so a
+-- full sweep of 40 tokens takes ~1 s at the driver's 0.1 s interval and no
+-- frame does more than a handful of boxes. Gear/spec reach the session
+-- player table when the inspect completes (Inspect_Simple.lua) or when the
+-- player is first recorded (Utils.lua PD.RecordEnemy).
 ----------------------------------------------------------------------
-local function HighlightDataUpdater(workerId)
-    local cyclesWithoutWork = 0
-    local MAX_IDLE_CYCLES = 50
-
-    while true do
-        local totalWorkers = PD.MAX_HIGHLIGHT_WORKERS or 12
-        local workDone = false
-
-        -- First pass: Sync data from database to GUID-indexed player tables (partitioned by worker)
-        -- OPTIMIZED: Only process if db exists and has data
-        if PD.db and PD.db.gearData and next(PD.db.gearData) then
-            local count = 0
-            local syncedCount = 0
-            for gearKey, gearData in pairs(PD.db.gearData) do
-                -- Partition work across worker pool
-                count = count + 1
-                if (count % totalWorkers) == (workerId - 1) then
-                    -- Gear cache is GUID-keyed in current builds; keep name fallback for legacy data
-                    local guid = nil
-                    if PD.playersByGUID[gearKey] then
-                        guid = gearKey
-                    else
-                        guid = PD.guidByName[gearKey]
-                    end
-                    if guid then
-                        local playerData = PD.playersByGUID[guid]
-                        if playerData then
-                            -- Sync spec from gear data if changed
-                            if gearData.spec and playerData.spec ~= gearData.spec then
-                                playerData.spec = gearData.spec
-                                playerData.specDetectedAt = gearData.inspectedAt or time()
-                                syncedCount = syncedCount + 1
-                                workDone = true
-                            end
-
-                            -- Sync gear info
-                            if gearData.avgIlvl and playerData.avgIlvl ~= gearData.avgIlvl then
-                                playerData.avgIlvl = gearData.avgIlvl
-                                playerData.gearScore = gearData.totalScore
-                                playerData.gearType = gearData.gearType
-                                workDone = true
-                            end
-                        end
-                    end
-                    coroutine.yield()
-                end
-            end
-        end
-
-        -- Second pass: Refresh active highlights using GUID-based lookups (partitioned by worker)
-        -- OPTIMIZED: Only process if there are active highlights
-        if PD.highlightsByGUID and next(PD.highlightsByGUID) then
-            local count = 0
-            local refreshedCount = 0
-            for guid, nameplate in pairs(PD.highlightsByGUID) do
-                count = count + 1
-                if (count % totalWorkers) == (workerId - 1) then
-                    local frame = PD.highlightFrames[nameplate]
-                    if frame and frame:IsShown() then
-                        -- Find the unit for this nameplate
-                        for i = 1, 40 do
-                            local unit = "nameplate" .. i
-                            if UnitExists(unit) and UnitGUID(unit) == guid then
-                                -- Refresh highlight with latest data from database
-                                PD.ShowHighlight(unit)
-                                refreshedCount = refreshedCount + 1
-                                -- workDone = true -- Don't count refresh as "work" to avoid keeping worker awake for just refreshes
-                                break
-                            end
-                        end
-                    end
-                    -- Yield after each check to prevent blocking
-                    coroutine.yield()
-                end
-            end
-        end
-
-        -- Zombie prevention: Pause if idle for too long
-        if not workDone then
-            cyclesWithoutWork = cyclesWithoutWork + 1
-            if cyclesWithoutWork >= MAX_IDLE_CYCLES then
-                PD.Debug("[HL Worker " .. workerId .. "] Idle for " .. MAX_IDLE_CYCLES .. " cycles - pausing briefly")
-                cyclesWithoutWork = 0
-            end
-        else
-            cyclesWithoutWork = 0
-        end
-
-        -- Yield after full cycle before starting again
-        coroutine.yield()
+PD.HIGHLIGHT_REFRESH_PER_TICK = 4
+local refreshCursor = 0
+local function RefreshUnitBox(unit)
+    local frame = PD.boxByUnit and PD.boxByUnit[unit]
+    if frame and frame._unit == unit and frame:IsShown() and frame._cardKey and not frame._pdPlain then
+        local ok, err = pcall(PD.ShowHighlight, unit)
+        if not ok and PD.BoxDebugNote then PD.BoxDebugNote(unit, "refresh error: " .. tostring(err)) end
+        return true
     end
+    return false
 end
 
-----------------------------------------------------------------------
--- Initialize highlight updater pool (20 workers)
-----------------------------------------------------------------------
-function PD.InitHighlightUpdaters()
-    local workerCount = PD.MAX_HIGHLIGHT_WORKERS or 12
-    for i = 1, workerCount do
-        PD.highlightUpdaterCoroutines[i] = coroutine.create(function()
-            HighlightDataUpdater(i)
-        end)
+-- Refresh up to `count` boxes, continuing where the previous call stopped.
+function PD.HighlightRefreshSome(count)
+    local tokens = PD.PLATE_TOKENS
+    if not tokens then return 0 end
+    local done = 0
+    for _ = 1, (count or PD.HIGHLIGHT_REFRESH_PER_TICK) do
+        refreshCursor = refreshCursor % 40 + 1
+        if RefreshUnitBox(tokens[refreshCursor]) then done = done + 1 end
     end
-    PD.Debug("Initialized " .. workerCount .. " highlight updater workers")
+    return done
 end
 
-----------------------------------------------------------------------
--- Resume the highlight updaters (called periodically - 40 parallel workers)
--- OPTIMIZED: Batch resume with error handling, dead worker tracking, performance mode
-----------------------------------------------------------------------
+function PD.InitHighlightUpdaters() end   -- kept for older callers (no workers any more)
+
+-- Refresh every shown box now (kept API; the driver job uses PD.HighlightRefreshSome).
 function PD.UpdateHighlights()
     local startTime = debugprofilestop()
-
-    -- Performance mode: Reduce worker count
-    local workerCap = PD.MAX_HIGHLIGHT_WORKERS or 12
-    local workerCount = workerCap
-    if PD.db and PD.db.settings and PD.db.settings.performanceMode then
-        workerCount = math.max(4, math.floor(workerCap / 2))
+    local tokens = PD.PLATE_TOKENS
+    if tokens then
+        for i = 1, 40 do RefreshUnitBox(tokens[i]) end
     end
-
-    -- Scale workers by active highlights to reduce idle overhead
-    local activeHighlights = 0
-    if PD.highlightsByGUID then
-        for _ in pairs(PD.highlightsByGUID) do
-            activeHighlights = activeHighlights + 1
-        end
-    end
-    if activeHighlights > 0 then
-        workerCount = math.min(workerCount, math.max(2, math.ceil(activeHighlights / 4)))
-    elseif not (PD.db and PD.db.gearData and next(PD.db.gearData)) then
-        return
-    else
-        workerCount = 2
-    end
-
-    -- Initialize workers if not done yet
-    if #PD.highlightUpdaterCoroutines == 0 then
-        PD.InitHighlightUpdaters()
-    end
-
-    local deadWorkers = 0
-    local resumeErrors = 0
-
-    -- Resume workers in parallel - OPTIMIZED
-    for i = 1, workerCount do
-        local co = PD.highlightUpdaterCoroutines[i]
-        if co then
-            local status = coroutine.status(co)
-            if status == "dead" then
-                -- Recreate dead worker (zombie recovery)
-                PD.Debug("[RECOVERY] Highlight worker " .. i .. " died - recreating")
-                PD.highlightUpdaterCoroutines[i] = coroutine.create(function()
-                    HighlightDataUpdater(i)
-                end)
-                co = PD.highlightUpdaterCoroutines[i]
-                deadWorkers = deadWorkers + 1
-            end
-
-            if coroutine.status(co) == "suspended" then
-                local ok, err = pcall(coroutine.resume, co)
-                if not ok then
-                    PD.Debug("[ERROR] Failed to resume highlight worker " .. i .. ": " .. tostring(err))
-                    resumeErrors = resumeErrors + 1
-                end
-            end
-        end
-    end
-
-    -- System health check
-    if deadWorkers > 5 then
-        PD.Debug("[WARNING] " .. deadWorkers .. " dead highlight workers recovered")
-    end
-    if resumeErrors > 0 then
-        PD.Debug("[WARNING] " .. resumeErrors .. " highlight workers failed to resume")
-    end
-
-    -- Performance tracking
     local updateTime = (debugprofilestop() - startTime) / 1000
     PD.perfStats.highlightUpdates = PD.perfStats.highlightUpdates + 1
     PD.perfStats.highlightTime = PD.perfStats.highlightTime + updateTime
@@ -468,8 +722,8 @@ function PD.UpdateNameplateText(unit, isEnemy)
     if not nameplate then return end
 
     local name = UnitName(unit)
-    if not name then return end
-    local guid = UnitGUID(unit)
+    if not Usable(name) then return end
+    local guid = PD.GetCanonicalPlayerGUID(UnitGUID(unit))
 
     -- Hide text in excluded zones (but still allow data collection)
     if PD.IsInExcludedZone() then
@@ -478,20 +732,16 @@ function PD.UpdateNameplateText(unit, isEnemy)
     end
 
     -- Get player data
-    local playerData = guid and PD.playersByGUID[guid]
-    if not playerData then
-        playerData = isEnemy and PD.recentEnemies[name] or PD.friendlyPlayers[name]
-    end
+    local playerData = PD.GetPlayerData(guid) or PD.GetPlayerData(name)
     if not playerData then return end
 
     -- Get or create text frames
     local textFrames = PD.nameplateTextFrames[nameplate]
     if not textFrames then
         -- Create container frame
-        local container = CreateFrame("Frame", nil, nameplate)
+        local container = PD.CreateOverlayFrame(PD.GetHighlightLayer())
         container:SetFrameStrata("MEDIUM")
         container:SetFrameLevel(10)
-        container:SetPoint("BOTTOM", nameplate, "TOP", 0, 5)
         container:SetWidth(150)
         container:SetHeight(30)
 
@@ -527,7 +777,9 @@ function PD.UpdateNameplateText(unit, isEnemy)
         textFrames.specText:SetText("")
     end
 
-    textFrames.container:Show()
+    if PD.AnchorToNameplate(textFrames.container, nameplate, "BOTTOM", "TOP", 0, 5) then
+        textFrames.container:Show()
+    end
 end
 
 ----------------------------------------------------------------------
@@ -549,6 +801,89 @@ end
 -- Show highlight box below nameplate (ENHANCED VERSION)
 -- OPTIMIZED: Early exits, frame pooling, reduced API calls
 ----------------------------------------------------------------------
+----------------------------------------------------------------------
+-- v4.4.1: box fast path. ShowHighlight runs for every visible enemy about
+-- once a second (refresh) and on every resync; when none of the inputs that
+-- shape the box and its card changed, the full rebuild (dozens of strings and
+-- tables) is skipped. The signature lives in a reused table on the frame.
+----------------------------------------------------------------------
+-- v4.5.0: box colours come from the Colors tab (PD.GetColor / PD.ThreatColorRGBA)
+local function EngageName(guid)
+    local engage = PD.enemyAttackingFriendly and PD.enemyAttackingFriendly[guid]
+    if engage and engage.lastSeen and (time() - engage.lastSeen) <= 20 then
+        return engage.friendlyName or "Friendly"
+    end
+    return false
+end
+
+local SIG_N = 0
+local function BoxSig(frame, write, unit, nameplate, guid, name, pd, threatScore, threatLabel,
+                      isPriority, pvpRecord, isToxic, isStealthed, partiallyVisible, isTargetingPlayer, emphasize)
+    local sig = frame._sig
+    if not sig then
+        if not write then return false end
+        sig = {}
+        frame._sig = sig
+    end
+    local gd = PD.GetGearData and PD.GetGearData(name, guid) or nil
+    local real = gd and tonumber(gd.avgIlvl) and gd.avgIlvl > 0 or false
+    local status = false
+    if not real then
+        local inSanctuary = PD.IsInSanctuaryZone and PD.IsInSanctuaryZone()
+        local inPvP = (PD.IsInPvPInstance and PD.IsInPvPInstance()) or (PD.IsInDangerZone and PD.IsInDangerZone())
+        status = InspectStatusText(guid, unit, (inSanctuary or inPvP) and true or false)
+    end
+    local i = 0
+    local same = true
+    -- inline "push": compare (or store) each value in order
+    local v
+    v = unit;                               i = i + 1; if sig[i] ~= v then same = false; if write then sig[i] = v end end
+    v = nameplate;                          i = i + 1; if sig[i] ~= v then same = false; if write then sig[i] = v end end
+    v = guid;                               i = i + 1; if sig[i] ~= v then same = false; if write then sig[i] = v end end
+    v = name;                               i = i + 1; if sig[i] ~= v then same = false; if write then sig[i] = v end end
+    v = pd.class or false;                  i = i + 1; if sig[i] ~= v then same = false; if write then sig[i] = v end end
+    v = pd.spec or false;                   i = i + 1; if sig[i] ~= v then same = false; if write then sig[i] = v end end
+    v = pd.level or false;                  i = i + 1; if sig[i] ~= v then same = false; if write then sig[i] = v end end
+    v = pd.race or false;                   i = i + 1; if sig[i] ~= v then same = false; if write then sig[i] = v end end
+    v = threatScore or false;               i = i + 1; if sig[i] ~= v then same = false; if write then sig[i] = v end end
+    v = threatLabel or false;               i = i + 1; if sig[i] ~= v then same = false; if write then sig[i] = v end end
+    v = isPriority and true or false;       i = i + 1; if sig[i] ~= v then same = false; if write then sig[i] = v end end
+    v = pvpRecord and pvpRecord.killedUs or false; i = i + 1; if sig[i] ~= v then same = false; if write then sig[i] = v end end
+    v = pvpRecord and pvpRecord.weKilled or false; i = i + 1; if sig[i] ~= v then same = false; if write then sig[i] = v end end
+    v = isToxic and true or false;          i = i + 1; if sig[i] ~= v then same = false; if write then sig[i] = v end end
+    v = isStealthed and true or false;      i = i + 1; if sig[i] ~= v then same = false; if write then sig[i] = v end end
+    v = partiallyVisible and true or false; i = i + 1; if sig[i] ~= v then same = false; if write then sig[i] = v end end
+    v = isTargetingPlayer and true or false; i = i + 1; if sig[i] ~= v then same = false; if write then sig[i] = v end end
+    v = emphasize and true or false;        i = i + 1; if sig[i] ~= v then same = false; if write then sig[i] = v end end
+    v = gd or false;                        i = i + 1; if sig[i] ~= v then same = false; if write then sig[i] = v end end
+    v = gd and gd.avgIlvl or false;         i = i + 1; if sig[i] ~= v then same = false; if write then sig[i] = v end end
+    v = gd and gd.gearType or false;        i = i + 1; if sig[i] ~= v then same = false; if write then sig[i] = v end end
+    v = gd and gd.spec or false;            i = i + 1; if sig[i] ~= v then same = false; if write then sig[i] = v end end
+    v = gd and gd.inspectedAt or false;     i = i + 1; if sig[i] ~= v then same = false; if write then sig[i] = v end end
+    v = status;                             i = i + 1; if sig[i] ~= v then same = false; if write then sig[i] = v end end
+    v = EngageName(guid);                   i = i + 1; if sig[i] ~= v then same = false; if write then sig[i] = v end end
+    v = (PD.KOSGet and PD.KOSGet(name, guid)) and true or false; i = i + 1; if sig[i] ~= v then same = false; if write then sig[i] = v end end
+    v = PD.IsSharedKOSName(name) and true or false; i = i + 1; if sig[i] ~= v then same = false; if write then sig[i] = v end end
+    v = PD.settingsGen or 0;                i = i + 1; if sig[i] ~= v then same = false; if write then sig[i] = v end end
+    v = (PD.IsInSanctuaryZone and PD.IsInSanctuaryZone()) and true or false; i = i + 1; if sig[i] ~= v then same = false; if write then sig[i] = v end end
+    v = PD.boxGen or 0;                     i = i + 1; if sig[i] ~= v then same = false; if write then sig[i] = v end end
+    SIG_N = i
+    return same, real
+end
+PD.HighlightBoxSig = BoxSig
+
+-- Everything the full path would still have to do for an unchanged box.
+local function FastPathOK(frame, unit, nameplate, guid)
+    if not (frame and frame:IsShown() and frame._sig) then return false end
+    if frame._unit ~= unit or frame._guid ~= guid or frame._cardKey ~= guid then return false end
+    if frame._anchorPlate ~= nameplate or PD.highlightsByGUID[guid] ~= nameplate then return false end
+    if PD.boxByUnit[unit] ~= frame then return false end
+    local plain = PD.plainBoxes[nameplate]
+    if plain and plain ~= frame and plain:IsShown() then return false end
+    if PD.CardStackHas and not PD.CardStackHas(guid) then return false end
+    return true
+end
+
 function PD.ShowHighlight(unit)
     -- Early exit checks (cheapest first)
     if not unit then return end
@@ -565,40 +900,53 @@ function PD.ShowHighlight(unit)
         allowHighlight, gateReason = true, "no_gate_function"
     end
     if not allowHighlight then
-        if PD.debugMode then
-            PD.Debug("ShowHighlight BLOCKED: " .. tostring(UnitName(unit) or unit) .. " | reason=" .. tostring(gateReason or "unknown"))
-        end
+        BoxNote(unit, "skipped: " .. tostring(gateReason or "gate"))
         PD.HideHighlight(unit)
         return
     end
 
-    local nameplate = C_NamePlate.GetNamePlateForUnit(unit)
-    if not nameplate then
-        PD.Debug("No nameplate found for unit: " .. tostring(unit))
+    local okPlate, nameplate = pcall(C_NamePlate.GetNamePlateForUnit, unit)
+    if not okPlate or not nameplate then
+        BoxNote(unit, "skipped: no nameplate frame (forbidden plate, e.g. in an instance, or plate not created yet)")
+        return
+    end
+    if PD.IsForbiddenFrame(nameplate) then
+        BoxNote(unit, "skipped: nameplate is forbidden")
         return
     end
 
-    local name = UnitName(unit)
-    local guid = UnitGUID(unit)
-    PD.Debug("ShowHighlight called for: " .. tostring(name) .. " (GUID: " .. tostring(guid) .. ")")
+    -- v4.3.6: UnitName / UnitGUID are SecretWhenUnitIdentityRestricted
+    -- (UnitDocumentation.lua; UnitGUID's unit is UnitTokenPvPRestrictedForAddOns).
+    -- A secret identity used to end here ("No GUID available") with no box.
+    local rawName, rawGuid = UnitName(unit), UnitGUID(unit)
+    if not Usable(rawName) or not Usable(rawGuid) then
+        PD.ShowPlainBox(unit, nameplate, "name/GUID are secret values")
+        return
+    end
+    local name = rawName
+    local guid = PD.GetCanonicalPlayerGUID(rawGuid)
+    if PD.debugMode then PD.Debug("ShowHighlight called for: " .. tostring(name) .. " (GUID: " .. tostring(guid) .. ")") end
 
     if not guid then
-        PD.Debug("No GUID available for unit")
+        PD.ShowPlainBox(unit, nameplate, "no usable GUID")
         return
     end
+    -- v4.4.0: the plain (first-frame) box stays up until the full box is
+    -- shown at the end of this function, so an early return never leaves
+    -- the enemy without a box.
 
     -- Get player data via GUID (primary lookup)
     -- If no data exists yet, create minimal entry so highlight can be shown
-    local playerData = PD.playersByGUID[guid]
+    local playerData = PD.GetPlayerData(guid)
     if not playerData then
-        PD.Debug("No player data found for GUID: " .. guid .. " - creating minimal entry")
+        if PD.debugMode then PD.Debug("No player data found for GUID: " .. guid .. " - creating minimal entry") end
         local _, class = UnitClass(unit)
         local level = PD.DisplayLevel(unit)
         local _, race = UnitRace(unit)
         PD.RecordEnemy(name, guid, class, level, race)
-        playerData = PD.playersByGUID[guid]
+        playerData = PD.GetPlayerData(guid)
         if not playerData then
-            PD.Debug("ERROR: Failed to create player data for GUID: " .. guid)
+            if PD.debugMode then PD.Debug("ERROR: Failed to create player data for GUID: " .. guid) end
             return
         end
     elseif not playerData.class or playerData.class == "UNKNOWN" then
@@ -606,33 +954,29 @@ function PD.ShowHighlight(unit)
         local _, class = UnitClass(unit)
         if class then
             playerData.class = class
-            PD.Debug("Updated missing class for " .. name .. ": " .. class)
+            if PD.debugMode then PD.Debug("Updated missing class for " .. name .. ": " .. class) end
         end
     end
 
     local normalizedGuid = (PD.NormalizePlayerGUID and PD.NormalizePlayerGUID(guid)) or guid
 
-    -- Clutter control: when we have an enemy targeted, only show boxes for
-    -- that target or enemies currently targeting us.
-    local hasEnemyTarget = UnitExists("target") and UnitIsPlayer("target") and PD.IsEnemyPlayer("target")
-    local currentTargetGUID = hasEnemyTarget and UnitGUID("target") or nil
+    -- v4.4.0: target emphasis is PURELY VISUAL. The old "clutter control"
+    -- hid every other enemy box while an enemy was targeted, and nothing
+    -- re-drew them until each plate was removed and re-added (the live
+    -- "boxes collapse until enemies leave view" bug). Other boxes now stay;
+    -- the target's box is drawn brighter, thicker and on top
+    -- (PD.ApplyTargetEmphasis).
+    local hasEnemyTarget = UnitExists("target") and SafeBool(UnitIsPlayer, "target") and PD.IsEnemyPlayer("target")
+    local targetGUIDRaw = hasEnemyTarget and UnitGUID("target") or nil
+    local currentTargetGUID = Usable(targetGUIDRaw) and PD.GetCanonicalPlayerGUID(targetGUIDRaw) or nil
     local isCurrentTarget = currentTargetGUID and (guid == currentTargetGUID)
-    local isTargetingPlayer = UnitExists(unit .. "target") and UnitIsUnit(unit .. "target", "player")
-
-    if hasEnemyTarget and (not isCurrentTarget) and (not isTargetingPlayer) then
-        local existing = PD.highlightFrames[nameplate]
-        if existing then
-            ClearTrail(existing)
-            if existing._targetLocatorArrow then existing._targetLocatorArrow:Hide() end
-            if existing._targetingYouText then existing._targetingYouText:Hide() end
-            if existing._facingArrow then existing._facingArrow:Hide() end
-            existing:Hide()
-        end
-        if guid and PD.highlightsByGUID then
-            PD.highlightsByGUID[guid] = nil
-        end
-        return
+    if hasEnemyTarget and not currentTargetGUID then
+        isCurrentTarget = SafeBool(UnitIsUnit, unit, "target")   -- target identity secret: compare tokens
+        if isCurrentTarget == nil then hasEnemyTarget = false end -- can't tell: don't hide boxes
     end
+    local isTargetingPlayer = UnitExists(unit .. "target") and SafeBool(UnitIsUnit, unit .. "target", "player") or false
+
+    local emphasizeAsTarget = (hasEnemyTarget and isCurrentTarget) and true or false
 
     -- Check if this is a priority target (ganker/killer)
     local isPriority = false
@@ -677,14 +1021,32 @@ function PD.ShowHighlight(unit)
     local boxWidth, boxHeight = PD.GetRaceDimensions(race)
 
     local frame = PD.highlightFrames[nameplate]
+    if FastPathOK(frame, unit, nameplate, guid) then
+        local same, real = BoxSig(frame, false, unit, nameplate, guid, name, playerData, threatScore, threatLabel,
+            isPriority, pvpRecord, isToxic, isStealthed, partiallyVisible, isTargetingPlayer, emphasizeAsTarget)
+        if same then
+            PD.boxStats.fastPath = (PD.boxStats.fastPath or 0) + 1
+            if PD.CardStackTouch then PD.CardStackTouch(guid) end
+            if not real then
+                -- same inspect trigger as the full path (QueueInspect de-duplicates)
+                local inSanctuary = PD.IsInSanctuaryZone and PD.IsInSanctuaryZone()
+                local inPvP = (PD.IsInPvPInstance and PD.IsInPvPInstance()) or (PD.IsInDangerZone and PD.IsInDangerZone())
+                if (inSanctuary or inPvP) and PD.QueueInspect and UnitExists(unit) and InInspectRange(unit) then
+                    PD.QueueInspect(name, unit, false)
+                end
+            end
+            if PD.LiveRefreshUnitTags then pcall(PD.LiveRefreshUnitTags, unit) end
+            return
+        end
+    end
+    PD.boxStats.fullPath = (PD.boxStats.fullPath or 0) + 1
     if not frame then
         -- ================================================================
         -- MAIN FRAME - RED BOX positioned BELOW nameplate, CENTERED
         -- ================================================================
-        frame = CreateFrame("Frame", nil, nameplate)
+        frame = PD.CreateOverlayFrame(PD.GetHighlightLayer())
         frame:SetFrameStrata("BACKGROUND")
         frame:SetFrameLevel(10)  -- Higher level to ensure visibility
-        frame:SetPoint("TOP", nameplate, "BOTTOM", 0, -5)  -- CENTERED below nameplate, 5px gap
         frame:SetWidth(boxWidth)
         frame:SetHeight(boxHeight)
 
@@ -869,8 +1231,17 @@ function PD.ShowHighlight(unit)
         priorityText:SetPoint("BOTTOM", frame, "TOP", 0, 5)
         priorityText:SetJustifyH("CENTER")
 
+        -- v4.3.2: badge art behind the label. The label used to carry
+        -- Unicode glyphs (crossed swords / warning sign / speech bubble) that
+        -- WoW's fonts do not contain, which drew as missing-glyph boxes.
+        local priorityBadge = frame:CreateTexture(nil, "ARTWORK")
+        priorityBadge:SetPoint("CENTER", priorityText, "CENTER", 0, 0)
+        priorityBadge:SetSize(110, 24)
+        priorityBadge:Hide()
+        frame._priorityBadge = priorityBadge
+
         local stealthText = frame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-        stealthText:SetPoint("TOP", priorityText, "BOTTOM", 0, -2)
+        stealthText:SetPoint("TOP", priorityText, "BOTTOM", 0, -4)
         stealthText:SetJustifyH("CENTER")
 
         -- Toxic skull icon (top right of red box)
@@ -972,7 +1343,7 @@ function PD.ShowHighlight(unit)
         frame._threatScoreBg = threatScoreBg
 
         PD.highlightFrames[nameplate] = frame
-        PD.Debug("Created new highlight frame for: " .. tostring(name) .. " with info box visible")
+        if PD.debugMode then PD.Debug("Created new highlight frame for: " .. tostring(name) .. " with info box visible") end
     else
         -- Update existing frame size based on race
         frame:SetWidth(boxWidth)
@@ -980,9 +1351,16 @@ function PD.ShowHighlight(unit)
     end
 
 
+    -- Fixed offset from THIS nameplate, recomputed on every show (recycled plates too).
+    local anchored, anchorWhy = PD.AnchorToNameplate(frame, nameplate, "TOP", "BOTTOM", 0, -BOX_GAP)
+    if not anchored then
+        BoxNote(unit, anchorWhy)
+        return
+    end
+
     -- Store GUID reference in frame for fast lookups
     if not guid then
-        PD.Debug("ERROR: ShowHighlight called with nil guid for nameplate: " .. tostring(name))
+        if PD.debugMode then PD.Debug("ERROR: ShowHighlight called with nil guid for nameplate: " .. tostring(name)) end
         return
     end
     frame._guid = guid
@@ -994,31 +1372,22 @@ function PD.ShowHighlight(unit)
     -- Update border color and style based on stealth/priority
     if isStealthed then
         -- STEALTH: Purple pulsing border for stealthed enemies
-        local stealthColor = partiallyVisible and {0.8, 0, 1, 1} or {0.5, 0, 0.8, 1}  -- Bright purple if spotted, dark if hidden
-        frame._trailColor = { stealthColor[1], stealthColor[2], stealthColor[3] }
-        frame._borders[1]:SetColorTexture(stealthColor[1], stealthColor[2], stealthColor[3], stealthColor[4])
-        frame._borders[2]:SetColorTexture(stealthColor[1], stealthColor[2], stealthColor[3], stealthColor[4])
-        frame._borders[3]:SetColorTexture(stealthColor[1], stealthColor[2], stealthColor[3], stealthColor[4])
-        frame._borders[4]:SetColorTexture(stealthColor[1], stealthColor[2], stealthColor[3], stealthColor[4])
+        -- v4.5.0: Colors tab "Stealthed enemy"; darker while hidden (no table per call)
+        local sc = PD.GetColor and PD.GetColor("stealth") or STEALTH_FALLBACK
+        local k = partiallyVisible and 1 or 0.62
+        local sr, sg, sb, sa = sc[1] * k, sc[2] * k, sc[3] * k, sc[4] or 1
+        local tc = frame._trailColor
+        if not tc or tc == DEFAULT_TRAIL_COLOR then tc = {}; frame._trailColor = tc end
+        tc[1], tc[2], tc[3] = sr, sg, sb
+        frame._borders[1]:SetColorTexture(sr, sg, sb, sa)
+        frame._borders[2]:SetColorTexture(sr, sg, sb, sa)
+        frame._borders[3]:SetColorTexture(sr, sg, sb, sa)
+        frame._borders[4]:SetColorTexture(sr, sg, sb, sa)
 
-        -- Pulsing animation for stealth
+        -- Pulsing animation for stealth (v4.4.1: driver job, state on the frame)
         if not frame._stealthPulse then
-            local pulseState = 0
-            frame._stealthPulse = C_Timer.NewTicker(0.1, function()
-                if not frame:IsShown() then
-                    if frame._stealthPulse then
-                        frame._stealthPulse:Cancel()
-                        frame._stealthPulse = nil
-                    end
-                    return
-                end
-                pulseState = pulseState + 0.1
-                local alpha = 0.5 + 0.5 * math.sin(pulseState * 3)
-                frame._borders[1]:SetAlpha(alpha)
-                frame._borders[2]:SetAlpha(alpha)
-                frame._borders[3]:SetAlpha(alpha)
-                frame._borders[4]:SetAlpha(alpha)
-            end)
+            frame._pulseState = 0
+            frame._stealthPulse = PD.NewTicker(0.1, PD.HighlightStealthPulseTick, frame, "box stealth pulse")
         end
 
         -- Stop other animations
@@ -1030,7 +1399,9 @@ function PD.ShowHighlight(unit)
     elseif isPriority then
         -- PRIORITY: Flashing for gankers (use priority color)
         local c = colors.priority
-        frame._trailColor = { c[1], c[2], c[3] }
+        local tc = frame._trailColor
+        if not tc or tc == DEFAULT_TRAIL_COLOR then tc = {}; frame._trailColor = tc end
+        tc[1], tc[2], tc[3] = c[1], c[2], c[3]
         frame._borders[1]:SetColorTexture(c[1], c[2], c[3], c[4])
         frame._borders[2]:SetColorTexture(c[1], c[2], c[3], c[4])
         frame._borders[3]:SetColorTexture(c[1], c[2], c[3], c[4])
@@ -1038,46 +1409,24 @@ function PD.ShowHighlight(unit)
 
         -- Start flashing animation if not already running
         if not frame._flashTicker then
-            local flashState = false
-            frame._flashTicker = C_Timer.NewTicker(0.5, function()
-                if not frame:IsShown() then
-                    if frame._flashTicker then
-                        frame._flashTicker:Cancel()
-                        frame._flashTicker = nil
-                    end
-                    return
-                end
-                flashState = not flashState
-                local alpha = flashState and 1 or 0.3
-                frame._borders[1]:SetAlpha(alpha)
-                frame._borders[2]:SetAlpha(alpha)
-                frame._borders[3]:SetAlpha(alpha)
-                frame._borders[4]:SetAlpha(alpha)
-            end)
+            frame._flashState = false
+            frame._flashTicker = PD.NewTicker(0.5, PD.HighlightFlashTick, frame, "box ganker flash")
         end
     else
         -- Normal enemy: Use THREAT SCORE to determine color
         local c = colors.normal  -- Default
 
-        -- Threat-based color gradient
-        if threatScore then
-            if threatScore >= 8 then
-                -- Extreme threat: RED
-                c = {1, 0, 0, 1}
-            elseif threatScore >= 6 then
-                -- High threat: ORANGE
-                c = {1, 0.5, 0, 1}
-            elseif threatScore >= 4 then
-                -- Medium threat: YELLOW
-                c = {1, 1, 0, 1}
-            else
-                -- Low threat: GREEN
-                c = {0, 1, 0, 1}
-            end
+        -- Threat-based color gradient (v4.5.0: colours from the Colors tab; KOS has its own)
+        if PD.KOSGet and PD.KOSGet(name, guid) and PD.GetColor then
+            c = PD.GetColor("kos")
+        elseif type(threatScore) == "number" and PD.ThreatColorRGBA then
+            c = PD.ThreatColorRGBA(threatScore)
         end
 
-        -- Set all 4 border textures to the same color
-        frame._trailColor = { c[1], c[2], c[3] }
+        -- Set all 4 border textures to the same color (v4.4.1: trail colour table reused)
+        local tc = frame._trailColor
+        if not tc or tc == DEFAULT_TRAIL_COLOR then tc = {}; frame._trailColor = tc end
+        tc[1], tc[2], tc[3] = c[1], c[2], c[3]
         frame._borders[1]:SetColorTexture(c[1], c[2], c[3], c[4])
         frame._borders[2]:SetColorTexture(c[1], c[2], c[3], c[4])
         frame._borders[3]:SetColorTexture(c[1], c[2], c[3], c[4])
@@ -1109,12 +1458,18 @@ function PD.ShowHighlight(unit)
             local rec = PD.GetPvPRecordByGuidOrName and PD.GetPvPRecordByGuidOrName(normalizedGuid, name)
             kills = rec and rec.killedUs or 0
         end
-        frame._priorityText:SetText("|cffFF0000⚔ GANKER " .. kills .. "x ⚔|r")
+        frame._priorityText:SetText("|cffFFE0E0GANKER " .. kills .. "x|r")
+        PD.SetHighlightBadge(frame, "Interface\\AddOns\\PlayerDetector\\Media\\GankerBadge")
     elseif threatScore and threatScore >= 8 then
         local color = PD.GetThreatColor(threatScore)
-        frame._priorityText:SetText(color .. "⚠ HIGH THREAT ⚠|r")
+        frame._priorityText:SetText(color .. "HIGH THREAT|r")
+        PD.SetHighlightBadge(frame, "Interface\\AddOns\\PlayerDetector\\Media\\ThreatBadge")
+    elseif PD.IsSharedKOSName(name) then
+        frame._priorityText:SetText("|cffFFD9A0SHARED KOS|r")
+        PD.SetHighlightBadge(frame, "Interface\\AddOns\\PlayerDetector\\Media\\SharedKOSBadge")
     else
         frame._priorityText:SetText("")
+        PD.SetHighlightBadge(frame, nil)
     end
 
     -- ==========================================
@@ -1122,10 +1477,10 @@ function PD.ShowHighlight(unit)
     -- ==========================================
     if isStealthed then
         if partiallyVisible then
-            frame._stealthText:SetText("|cffFF00FF⚠ SPOTTED|r")
+            frame._stealthText:SetText("|cffFF00FFSPOTTED|r")
             --PD.
         else
-            frame._stealthText:SetText("|cffAA00AA🗨 STEALTH|r")
+            frame._stealthText:SetText("|cffCC66FFSTEALTH|r")
         end
     else
         frame._stealthText:SetText("")
@@ -1151,19 +1506,8 @@ function PD.ShowHighlight(unit)
         frame._skullIcon:Show()
         -- Pulsing animation for toxic players
         if not frame._skullPulse then
-            local pulseState = 0
-            frame._skullPulse = C_Timer.NewTicker(0.15, function()
-                if not frame._skullIcon:IsShown() then
-                    if frame._skullPulse then
-                        frame._skullPulse:Cancel()
-                        frame._skullPulse = nil
-                    end
-                    return
-                end
-                pulseState = pulseState + 0.15
-                local scale = 1.0 + 0.2 * math.sin(pulseState * 4)
-                frame._skullIcon:SetSize(24 * scale, 24 * scale)
-            end)
+            frame._skullState = 0
+            frame._skullPulse = PD.NewTicker(0.15, PD.HighlightSkullPulseTick, frame, "box toxic skull")
         end
     else
         frame._skullIcon:Hide()
@@ -1191,26 +1535,28 @@ function PD.ShowHighlight(unit)
         gearIsStale = PD.IsGearDataStale(name, guid)
     end
 
+    local inspectAllowedHere = nil
     if gearIsStale then
-        PD.Debug("ShowHighlight: Missing/stale gear data for " .. name .. " (GUID: " .. tostring(guid) .. ") - triggering inspection")
+        if PD.debugMode then PD.Debug("ShowHighlight: Missing/stale gear data for " .. name .. " (GUID: " .. tostring(guid) .. ") - triggering inspection") end
 
         -- REAL-TIME: Immediately queue for inspection if we're in a zone where inspection is allowed
         local inSanctuary = PD.IsInSanctuaryZone and PD.IsInSanctuaryZone()
         local inPvP = (PD.IsInPvPInstance and PD.IsInPvPInstance()) or (PD.IsInDangerZone and PD.IsInDangerZone())
 
+        inspectAllowedHere = (inSanctuary or inPvP) and true or false
         if (inSanctuary or inPvP) and PD.QueueInspect then
             -- Check if unit still exists and is visible
-            if UnitExists(unit) and CheckInteractDistance(unit, 1) then
-                PD.Debug("  -> Queueing HIGH PRIORITY inspection for " .. name .. " (visible and in range)")
+            if UnitExists(unit) and InInspectRange(unit) then
+                if PD.debugMode then PD.Debug("  -> Queueing HIGH PRIORITY inspection for " .. name .. " (visible and in range)") end
                 PD.QueueInspect(name, unit, false)  -- false = enemy
             else
-                PD.Debug("  -> Cannot inspect " .. name .. " - out of range or not visible")
+                if PD.debugMode then PD.Debug("  -> Cannot inspect " .. name .. " - out of range or not visible") end
             end
         end
     elseif not tonumber(gearData.avgIlvl) then
-        PD.Debug("ShowHighlight: Gear data exists but no avgIlvl for " .. name)
+        if PD.debugMode then PD.Debug("ShowHighlight: Gear data exists but no avgIlvl for " .. name) end
     else
-        PD.Debug("ShowHighlight: Found gear data for " .. name .. " - ilvl: " .. tostring(gearData.avgIlvl))
+        if PD.debugMode then PD.Debug("ShowHighlight: Found gear data for " .. name .. " - ilvl: " .. tostring(gearData.avgIlvl)) end
     end
 
     -- ==========================================
@@ -1229,7 +1575,8 @@ function PD.ShowHighlight(unit)
         end
     end
     if frame._infoBox then
-        frame._infoBox:Show()
+        -- v4.3.2: the info card moved to the card stack (CardStack.lua).
+        frame._infoBox:Hide()
         -- Ensure info box text is visible
         if frame._ilvlText then frame._ilvlText:Show() end
         if frame._qualityText then frame._qualityText:Show() end
@@ -1270,8 +1617,8 @@ function PD.ShowHighlight(unit)
             frame._gearTypeText:SetText("Gear: " .. gearType)
         else
             -- Fallbacks if no gear data
-            frame._ilvlText:SetText("iLvl: ?")
-            frame._qualityText:SetText("Scanning Gear...")
+            frame._ilvlText:SetText(InspectStatusText(guid, unit, inspectAllowedHere))
+            frame._qualityText:SetText("")
             local classText = (playerData and playerData.class) or "Unknown"
             local playerLevel = playerData and playerData.level
             
@@ -1356,7 +1703,7 @@ function PD.ShowHighlight(unit)
         local inSanctuary = PD.IsInSanctuaryZone and PD.IsInSanctuaryZone()
         local inPvP = (PD.IsInPvPInstance and PD.IsInPvPInstance()) or (PD.IsInDangerZone and PD.IsInDangerZone())
         if (inSanctuary or inPvP) and PD.QueueInspect then
-            if UnitExists(unit) and CheckInteractDistance(unit, 1) then
+            if UnitExists(unit) and InInspectRange(unit) then
                 PD.QueueInspect(name, unit, false)  -- false = enemy
             end
         end
@@ -1447,19 +1794,8 @@ function PD.ShowHighlight(unit)
         if isPriority then
             -- Ganker: flash red/yellow
             if not frame._gankFlashTicker then
-                local flash = false
-                frame._gankFlashTicker = C_Timer.NewTicker(0.4, function()
-                    if not frame:IsShown() then
-                        if frame._gankFlashTicker then frame._gankFlashTicker:Cancel() frame._gankFlashTicker = nil end
-                        return
-                    end
-                    flash = not flash
-                    if flash then
-                        frame._fill:SetColorTexture(1, 0, 0, 0)
-                    else
-                        frame._fill:SetColorTexture(1, 1, 0, 0)
-                    end
-                end)
+                frame._gankFlash = false
+                frame._gankFlashTicker = PD.NewTicker(0.4, PD.HighlightGankFillTick, frame, "box ganker fill")
             end
         else
             if frame._gankFlashTicker then frame._gankFlashTicker:Cancel() frame._gankFlashTicker = nil end
@@ -1478,7 +1814,49 @@ function PD.ShowHighlight(unit)
             end
         end
     end
+    if PD.CardStackUpdate then
+        local rec = pvpRecord or (PD.GetPvPRecordByGuidOrName and PD.GetPvPRecordByGuidOrName(guid, name))
+        local tags = {}
+        if PD.KOSGet and PD.KOSGet(name, guid) then tags[#tags + 1] = "|TInterface\\AddOns\\PlayerDetector\\Media\\KOSSkull:12:12|t" .. (PD.ColorHex and PD.ColorHex("kos") or "|cffff2020") .. "KOS|r" end
+        if isPriority then tags[#tags + 1] = "|TInterface\\AddOns\\PlayerDetector\\Media\\Kill:12:12|t|cffff4040GANKER " .. tostring(rec and rec.killedUs or 0) .. "x|r" end
+        if PD.IsSharedKOSName(name) then tags[#tags + 1] = "|TInterface\\AddOns\\PlayerDetector\\Media\\PinKOS:12:12|t|cffff9900SHARED KOS|r" end
+        if isTargetingPlayer then tags[#tags + 1] = "|cffff8080TARGETING YOU|r" end
+        if isStealthed then tags[#tags + 1] = "|cffcc66ffSTEALTH|r" end
+        if isToxic then tags[#tags + 1] = "|cffaa00ffTOXIC|r" end
+        local gearLine = frame._ilvlText and frame._ilvlText:GetText() or ""
+        if hasRealData then
+            local q = frame._qualityText and frame._qualityText:GetText() or ""
+            local g = frame._gearTypeText and frame._gearTypeText:GetText() or ""
+            gearLine = gearLine .. (q ~= "" and ("  " .. q) or "") .. (g ~= "" and ("  " .. g) or "")
+        end
+        pcall(PD.CardStackUpdate, guid, {
+            name = name,
+            class = playerData.class,
+            level = playerData.level,
+            spec = playerData.spec,
+            threatScore = tonumber(threatScore) or 0,
+            threatLine = frame._threatText and frame._threatText:GetText() or "",
+            gearLine = gearLine,
+            pvpLine = frame._pvpText and frame._pvpText:GetText() or "",
+            engageLine = frame._friendlyEngageText and frame._friendlyEngageText:GetText() or "",
+            tags = tags,
+        })
+    end
     frame:Show()
+    frame:SetAlpha(PD.BoxAlpha and PD.BoxAlpha() or 1)   -- v4.5.0: Layout tab opacity
+    frame._unit = unit
+    PD.boxByUnit[unit] = frame
+    -- v4.4.0: the fast plain box (drawn synchronously on NAME_PLATE_UNIT_ADDED)
+    -- and its anonymous card are replaced by the full box / real card.
+    local plain = PD.plainBoxes[nameplate]
+    if plain and plain ~= frame then plain:Hide() end
+    if PD.CardStackDrop then pcall(PD.CardStackDrop, "unit:" .. tostring(unit)) end
+    frame._cardKey = guid
+    pcall(PD.ApplyTargetEmphasis, frame, emphasizeAsTarget)
+    if PD.LiveRefreshUnitTags then pcall(PD.LiveRefreshUnitTags, unit) end
+    BoxSig(frame, true, unit, nameplate, guid, name, playerData, threatScore, threatLabel,
+        isPriority, pvpRecord, isToxic, isStealthed, partiallyVisible, isTargetingPlayer, emphasizeAsTarget)
+    BoxNote(unit, "DRAWN (" .. tostring(frame._anchorMode) .. " mode)")
     if PD.debugMode then
         PD.Debug("ShowHighlight DRAWN: " .. tostring(name) .. " | reason=" .. tostring(gateReason or "allow"))
     end
@@ -1487,7 +1865,7 @@ function PD.ShowHighlight(unit)
     else
         StartTrail(frame, unit)
     end
-    PD.Debug("Highlight frame shown for: " .. tostring(name) .. (isPriority and " (PRIORITY)" or ""))
+    if PD.debugMode then PD.Debug("Highlight frame shown for: " .. tostring(name) .. (isPriority and " (PRIORITY)" or "")) end
 end
 
 ----------------------------------------------------------------------
@@ -1496,8 +1874,16 @@ end
 function PD.HideHighlight(unit)
     if not C_NamePlate or not C_NamePlate.GetNamePlateForUnit then return end
 
-    local nameplate = C_NamePlate.GetNamePlateForUnit(unit)
-    if not nameplate then return end
+    local byUnit = unit and PD.boxByUnit and PD.boxByUnit[unit]
+    if byUnit then
+        PD.boxByUnit[unit] = nil
+        if byUnit._unit == unit then byUnit:Hide() end
+    end
+    if PD.CardStackRemove and unit then pcall(PD.CardStackRemove, "unit:" .. tostring(unit)) end
+    local okP, nameplate = pcall(C_NamePlate.GetNamePlateForUnit, unit)
+    if not okP or not nameplate then return end
+    local plain = PD.plainBoxes and PD.plainBoxes[nameplate]
+    if plain then plain:Hide() end
 
     local frame = PD.highlightFrames[nameplate]
     if frame then
@@ -1506,16 +1892,18 @@ function PD.HideHighlight(unit)
         if frame._targetingYouText then frame._targetingYouText:Hide() end
         if frame._facingArrow then frame._facingArrow:Hide() end
         frame:Hide()
-
-        -- Clear the nameplate reference so it can be recreated when player returns
-        PD.highlightFrames[nameplate] = nil
+        if frame._flashTicker then frame._flashTicker:Cancel(); frame._flashTicker = nil end
+        if frame._stealthPulse then frame._stealthPulse:Cancel(); frame._stealthPulse = nil end
+        -- v4.3.2: keep the frame keyed by its nameplate and reuse it (re-anchored
+        -- on the next show) instead of orphaning a new frame per recycle.
 
         -- Also clear GUID reference if available
         if frame._guid then
             PD.highlightsByGUID[frame._guid] = nil
+            if PD.CardStackRemove then pcall(PD.CardStackRemove, frame._guid) end
         end
 
-        PD.Debug("Highlight hidden and cleared for: " .. tostring(UnitName(unit)))
+        PD.Debug("Highlight hidden and cleared")
     end
 
     -- Also hide text frames
@@ -1557,10 +1945,9 @@ function PD.ShowStealthDetectorMobHighlight(unit, reasonLabel)
 
     local frame = PD.stealthMobHighlightFrames[nameplate]
     if not frame then
-        frame = CreateFrame("Frame", nil, nameplate)
+        frame = PD.CreateOverlayFrame(PD.GetHighlightLayer())
         frame:SetFrameStrata("DIALOG")
         frame:SetFrameLevel(25)
-        frame:SetPoint("BOTTOM", nameplate, "TOP", 0, 16)
 
         local bg = frame:CreateTexture(nil, "BACKGROUND")
         bg:SetAllPoints(frame)
@@ -1620,17 +2007,14 @@ function PD.ShowStealthDetectorMobHighlight(unit, reasonLabel)
     end
 
     UpdateStealthDetectorMobFrameSize(frame)
+    if not PD.AnchorToNameplate(frame, nameplate, "BOTTOM", "TOP", 0, 16) then return end
 
     frame._guid = guid
     frame._unit = unit
     PD.stealthMobHighlightsByGUID[guid] = nameplate
 
     if not frame._pulseTicker then
-        frame._pulseTicker = C_Timer.NewTicker(0.08, function()
-            if not frame:IsShown() then return end
-            local pulse = 0.45 + (0.45 * math.abs(math.sin(GetTime() * 6)))
-            frame:SetAlpha(pulse)
-        end)
+        frame._pulseTicker = PD.NewTicker(0.08, PD.HighlightDetectorPulseTick, frame, "detector pulse")
     end
 
     frame:Show()
@@ -1672,43 +2056,67 @@ function PD.HideAllStealthDetectorMobHighlights()
         end
         PD.stealthMobHighlightFrames[nameplate] = nil
     end
-    PD.stealthMobHighlightsByGUID = {}
+    if PD.stealthMobHighlightsByGUID then
+        for k in pairs(PD.stealthMobHighlightsByGUID) do PD.stealthMobHighlightsByGUID[k] = nil end
+    else
+        PD.stealthMobHighlightsByGUID = {}
+    end
 end
 
 ----------------------------------------------------------------------
 -- Handle nameplate added
 ----------------------------------------------------------------------
 function PD.OnNameplateAdded(unit)
-    if not UnitIsPlayer(unit) then return end
+    local isPlayer, why = SafeBool(UnitIsPlayer, unit)
+    if not isPlayer then
+        BoxNote(unit, "skipped: not a player (" .. tostring(why or "UnitIsPlayer=false") .. ")")
+        -- v4.4.0: unit info is often not ready on the first frame (stealth
+        -- openers): retry next frame and on UNIT_NAME_UPDATE/FACTION/FLAGS.
+        if isPlayer == nil and PD.LiveScheduleRetry then PD.LiveScheduleRetry(unit, "isPlayer unknown") end
+        return
+    end
 
     if PD.IsEnemyPlayer(unit) then
-        local name = UnitName(unit)
-        local guid = UnitGUID(unit)
+        -- v4.4.0: a cheap plain box SYNCHRONOUSLY first (no inspect, class,
+        -- threat or throttle in the way); the full box replaces it below.
+        if PD.LiveFastBox then pcall(PD.LiveFastBox, unit) end
+        -- v4.3.6: the box first, and nothing below can stop it.
+        local okShow, errShow = pcall(PD.ShowHighlight, unit)
+        if not okShow then
+            BoxNote(unit, "ShowHighlight error: " .. tostring(errShow))
+            if PD.RecordAddonError then pcall(PD.RecordAddonError, "boxes", tostring(errShow)) end
+        end
+        if PD.LiveEnsureBox then pcall(PD.LiveEnsureBox, unit) end
+
+        local name, realm = UnitName(unit)
+        local rawGuid = UnitGUID(unit)
+        if not Usable(name) or not Usable(rawGuid) then
+            return      -- identity is secret here: box only, no records / alerts by name
+        end
+        if not Usable(realm) then realm = nil end
+        local guid = PD.GetCanonicalPlayerGUID(rawGuid)
         local _, class = UnitClass(unit)
         local level = PD.DisplayLevel(unit)
         local _, race = UnitRace(unit)
+        if not Usable(class) then class = nil end
+        if not Usable(race) then race = nil end
+        if not Usable(level) then level = "??" end
 
         -- Record enemy
-        PD.RecordEnemy(name, guid, class, level, race)
+        PD.RecordEnemy(name, guid, class, level, race, realm)
 
         -- PRIORITY: Queue for inspection immediately if in range (event-driven)
-        local inSanctuary = PD.IsInSanctuaryZone()
-        local inPvP = PD.IsInPvPInstance() or PD.IsInDangerZone()
-
-        if (inSanctuary or inPvP) and PD.QueueInspect and CheckInteractDistance(unit, 1) then
+        if PD.QueueInspect and InInspectRange(unit) then
             local needsInspection = true
             if PD.IsGearDataStale then
                 needsInspection = PD.IsGearDataStale(name, guid)
             end
 
             if needsInspection then
-                PD.Debug("[NAMEPLATE] High-priority inspection queued for " .. name .. " (in range)")
+                if PD.debugMode then PD.Debug("[NAMEPLATE] High-priority inspection queued for " .. name .. " (in range)") end
                 PD.QueueInspect(name, unit, false)  -- false = enemy
             end
         end
-
-        -- Show highlight IMMEDIATELY (with default values if no gear data yet)
-        PD.ShowHighlight(unit)
 
         -- Update nameplate text
         PD.UpdateNameplateText(unit, true)
@@ -1730,13 +2138,17 @@ function PD.OnNameplateAdded(unit)
                     PD.PrintPvPStats(name, guid, "detected")
                 end
                 if (not PD.ShouldPlayEnemyDetectedSound) or PD.ShouldPlayEnemyDetectedSound(guid) then
-                    PlaySound(SOUNDKIT.RAID_WARNING or 8959)
+                    if PD.PlayEnemyDetectedSound then
+                        PD.PlayEnemyDetectedSound()
+                    else
+                        PlaySound(SOUNDKIT.RAID_WARNING or 8959)
+                    end
                 end
             end
         end
 
         -- Check if targeting us (CRITICAL in excluded zones)
-        if UnitExists(unit .. "target") and UnitIsUnit(unit .. "target", "player") then
+        if UnitExists(unit .. "target") and SafeBool(UnitIsUnit, unit .. "target", "player") then
             PD.AlertTargeting(unit, name, class, level, race)
 
             -- Extra alert in excluded zones
@@ -1748,6 +2160,7 @@ function PD.OnNameplateAdded(unit)
     elseif PD.IsFriendlyPlayer(unit) then
         local name = UnitName(unit)
         local guid = UnitGUID(unit)
+        if not Usable(name) or not Usable(guid) then return end
         local _, class = UnitClass(unit)
         local level = PD.DisplayLevel(unit)
         local _, race = UnitRace(unit)
@@ -1762,5 +2175,125 @@ function PD.OnNameplateAdded(unit)
 
         -- Update nameplate text for friendly
         PD.UpdateNameplateText(unit, false)
+    else
+        -- v4.4.0: a player that is neither enemy nor friend yet = faction not
+        -- known on this frame (common right after a stealth break): retry.
+        if PD.LiveScheduleRetry then PD.LiveScheduleRetry(unit, "faction unknown") end
     end
 end
+
+----------------------------------------------------------------------
+-- v4.3.6: /pd debug boxes - why each plate did or didn't get a box, and a
+-- test box at screen centre that proves the overlay layer renders.
+----------------------------------------------------------------------
+local function Fmt(v)
+    if IsSecret(v) then return "<secret>" end
+    if type(v) == "number" then return string.format("%.3f", v) end
+    return tostring(v)
+end
+
+function PD.DiagnoseBoxUnit(unit)
+    local r = {}
+    if not SafeBool(UnitExists, unit) then return nil end
+    local isPlayer, why = SafeBool(UnitIsPlayer, unit)
+    r[#r + 1] = "player=" .. (isPlayer == nil and tostring(why) or tostring(isPlayer))
+    if not isPlayer then return table.concat(r, " ") .. " -> SKIP (not a player)" end
+    local enemy = PD.IsEnemyPlayer(unit)
+    r[#r + 1] = "enemy=" .. tostring(enemy)
+    local idSecret = C_Secrets and C_Secrets.ShouldUnitIdentityBeSecret and SafeBool(C_Secrets.ShouldUnitIdentityBeSecret, unit)
+    r[#r + 1] = "identitySecret=" .. tostring(idSecret) .. " name=" .. (Usable(UnitName(unit)) and "ok" or "secret") .. " guid=" .. (Usable(UnitGUID(unit)) and "ok" or "secret")
+    local allow, reason = true, "no gate"
+    if PD.ShouldHighlightEnemyUnit then
+        local ok, a, b = pcall(PD.ShouldHighlightEnemyUnit, unit)
+        if ok then allow, reason = a, b else allow, reason = false, "gate error: " .. tostring(a) end
+    end
+    r[#r + 1] = "gate=" .. tostring(allow) .. "(" .. tostring(reason) .. ")"
+    local okP, plate = pcall(C_NamePlate.GetNamePlateForUnit, unit)
+    if not okP or not plate then
+        r[#r + 1] = "plate=none (forbidden or not created)"
+    else
+        local forb = PD.IsForbiddenFrame(plate)
+        r[#r + 1] = "plate=ok forbidden=" .. tostring(forb)
+        local box = (PD.boxByUnit[unit]) or PD.highlightFrames[plate] or PD.plainBoxes[plate]
+        if box then
+            local w, h = box:GetWidth(), box:GetHeight()
+            r[#r + 1] = string.format("box shown=%s visible=%s mode=%s size=%sx%s alpha=%s",
+                tostring(box:IsShown()), tostring(box.IsVisible and box:IsVisible()), tostring(box._anchorMode),
+                Fmt(w), Fmt(h), Fmt(box.GetEffectiveAlpha and box:GetEffectiveAlpha() or box:GetAlpha()))
+        else
+            r[#r + 1] = "box=none"
+        end
+    end
+    return table.concat(r, " ")
+end
+
+function PD.ShowBoxTestBox(seconds)
+    local layer = PD.GetHighlightLayer()
+    local t = PD._boxTestFrame
+    if not t then
+        t = PD.CreateOverlayFrame(layer)
+        t:SetSize(160, 70)
+        t:SetFrameStrata("BACKGROUND")
+        t:SetFrameLevel(20)
+        local function edge(p1, p2, w, h)
+            local e = t:CreateTexture(nil, "ARTWORK")
+            e:SetColorTexture(0, 1, 0, 1)
+            e:SetPoint(p1, t, p1, 0, 0); e:SetPoint(p2, t, p2, 0, 0)
+            if w then e:SetWidth(w) end
+            if h then e:SetHeight(h) end
+        end
+        edge("TOPLEFT", "TOPRIGHT", nil, 3); edge("BOTTOMLEFT", "BOTTOMRIGHT", nil, 3)
+        edge("TOPLEFT", "BOTTOMLEFT", 3, nil); edge("TOPRIGHT", "BOTTOMRIGHT", 3, nil)
+        local fs = t:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+        fs:SetPoint("CENTER")
+        fs:SetText("PlayerDetector\ntest box")
+        PD._boxTestFrame = t
+    end
+    t:ClearAllPoints()
+    t:SetPoint("CENTER", layer, "CENTER", 0, 120)
+    t:Show()
+    C_Timer.After(seconds or 8, function() if PD._boxTestFrame then PD._boxTestFrame:Hide() end end)
+    return t
+end
+
+function PD.BoxDebugCommand(args)
+    local sub = args and args[3] or ""
+    if sub == "off" then
+        PD.debugBoxes = false
+        PD.Print("Box debug OFF")
+        return
+    end
+    PD.debugBoxes = true
+    local out = PD.Print
+    local layer = PD.GetHighlightLayer()
+    local ue = UIParent:GetEffectiveScale()
+    out(string.format("boxes: overlay PDHighlightLayer shown=%s visible=%s strata=%s level=%s alpha=%s eff scale=%s (UIParent %s) size=%sx%s",
+        tostring(layer:IsShown()), tostring(layer:IsVisible()), tostring(layer:GetFrameStrata()), tostring(layer:GetFrameLevel()),
+        Fmt(layer:GetAlpha()), Fmt(layer:GetEffectiveScale()), Fmt(ue), Fmt(layer:GetWidth()), Fmt(layer:GetHeight())))
+    out("boxes: layout opt-in template " .. (PD.GetOverlayTemplate() and (PD.GetOverlayTemplate() .. " used") or "not available on this client")
+        .. (PD.boxStats.templateError and (" (error: " .. PD.boxStats.templateError .. ")") or ""))
+    out(string.format("boxes: anchors refused %d, plate-parent fallbacks %d, both refused %d%s",
+        PD.boxStats.anchorFailures, PD.boxStats.plateFallbacks, PD.boxStats.refused,
+        PD.boxStats.lastAnchorError and (" | last: " .. PD.boxStats.lastAnchorError) or ""))
+    local secrets = C_Secrets and C_Secrets.HasSecretRestrictions and SafeBool(C_Secrets.HasSecretRestrictions)
+    out("boxes: client secret restrictions=" .. tostring(secrets) .. ", excluded zone=" .. tostring(PD.IsInExcludedZone and PD.IsInExcludedZone()))
+    local n = 0
+    for i = 1, 40 do
+        local unit = "nameplate" .. i
+        local d = PD.DiagnoseBoxUnit(unit)
+        if d then n = n + 1; out("  " .. unit .. ": " .. d) end
+    end
+    if n == 0 then out("boxes: no nameplate units right now (enemy nameplates must be enabled: Interface > Names > Enemy Players / Shift+V)") end
+    if PD.boxStats.reasons then
+        local parts = {}
+        for k, v in pairs(PD.boxStats.reasons) do parts[#parts + 1] = k .. " x" .. v end
+        table.sort(parts)
+        out("boxes: decisions so far: " .. table.concat(parts, "; "))
+    end
+    PD.ShowBoxTestBox(8)
+    out("boxes: a green TEST BOX is shown above screen centre for 8 s. If you can't see it, the overlay layer itself isn't rendering.")
+    out("boxes: debug ON - each plate's skip reason now prints as it happens (/pd debug boxes off).")
+end
+
+-- v4.3.7: load marker (last line; missing in /pd selftest = this file stopped with an error)
+do local pd = _G.PlayerDetector; if pd and pd.MarkFileLoaded then pd.MarkFileLoaded("Highlight.lua") end end

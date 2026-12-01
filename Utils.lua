@@ -1,6 +1,32 @@
+
+
 local PD = _G.PlayerDetector
 if not PD then error("PlayerDetector core not loaded before Utils.lua!") end
 
+local IsSecretValue = issecretvalue
+
+local function IsUsableIdentity(value)
+    return not (IsSecretValue and IsSecretValue(value)) and value ~= nil
+end
+
+local function GetItemInfoCompat(item)
+    local getItemInfo = (C_Item and C_Item.GetItemInfo) or _G.GetItemInfo
+    if type(getItemInfo) ~= "function" then
+        return nil
+    end
+    return getItemInfo(item)
+end
+
+local function CanonicalPlayerGUID(guid)
+    if not IsUsableIdentity(guid) then return nil end
+    return (PD.NormalizePlayerGUID and PD.NormalizePlayerGUID(guid)) or string.upper(guid)
+end
+
+function PD.GetCanonicalPlayerGUID(guid)
+    return CanonicalPlayerGUID(guid)
+end
+
+-- Helper to display level or ?? if unit is too high
 function PD.DisplayLevel(unit)
     local lvl = UnitLevel(unit)
     if lvl == -1 then
@@ -9,18 +35,27 @@ function PD.DisplayLevel(unit)
     return lvl
 end
 
+----------------------------------------------------------------------
+-- GUID-based player data access (PRIMARY SYSTEM)
+----------------------------------------------------------------------
+
+-- Get player data by GUID (preferred) or name (fallback)
 function PD.GetPlayerData(nameOrGuid)
-    if not nameOrGuid then return nil end
+    if not IsUsableIdentity(nameOrGuid) then return nil end
 
-    if PD.playersByGUID[nameOrGuid] then
-        return PD.playersByGUID[nameOrGuid], nameOrGuid
-    end
-
-    local guid = PD.guidByName[nameOrGuid]
+    -- Try as GUID first
+    local guid = CanonicalPlayerGUID(nameOrGuid)
     if guid and PD.playersByGUID[guid] then
         return PD.playersByGUID[guid], guid
     end
 
+    -- Try as name, convert to GUID
+    guid = PD.guidByName[nameOrGuid]
+    if guid and PD.playersByGUID[guid] then
+        return PD.playersByGUID[guid], guid
+    end
+
+    -- Legacy fallback
     if PD.recentEnemies[nameOrGuid] then
         return PD.recentEnemies[nameOrGuid], PD.recentEnemies[nameOrGuid].guid
     end
@@ -31,22 +66,103 @@ function PD.GetPlayerData(nameOrGuid)
     return nil, nil
 end
 
+-- Get GUID from name
 function PD.GetGuidFromName(name)
-    return PD.guidByName[name]
+    if not IsUsableIdentity(name) then return nil end
+    return CanonicalPlayerGUID(PD.guidByName[name])
 end
 
+-- Get name from GUID
 function PD.GetNameFromGuid(guid)
-    local data = PD.playersByGUID[guid]
+    local data = PD.playersByGUID[CanonicalPlayerGUID(guid)]
     return data and data.name or nil
 end
 
-function PD.Print(msg)
-    DEFAULT_CHAT_FRAME:AddMessage("|cff00ff00[PD]|r " .. tostring(msg))
+----------------------------------------------------------------------
+-- Print functions
+----------------------------------------------------------------------
+----------------------------------------------------------------------
+-- v4.4.0: ONE categorized chat router. Every addon chat line goes through
+-- PD.Chat(category, msg). Categories:
+--   "error"     always printed (errors, failures)
+--   "reply"     always printed (answers to a /pd command the user typed)
+--   "system"    always printed (login line)
+--   "important" printed at chat level Important (default) and Everything:
+--               kills, deaths, revenge, KOS sighting, gank encounter summary
+--   "info"      printed only at chat level Everything (detection spam:
+--               spotted / targeted / threat / scan lines)
+-- Setting "chatLevel" = "none" | "important" (default) | "all".
+----------------------------------------------------------------------
+PD.CHAT_LEVELS = { none = 0, important = 1, all = 2 }
+PD.CHAT_CATEGORY_MIN = { error = -1, reply = -1, system = -1, important = 1, info = 2 }
+PD._inCommand = PD._inCommand or 0
+PD.chatStats = PD.chatStats or { shown = 0, suppressed = 0, byCategory = {} }
+
+function PD.GetChatLevel()
+    local lvl = PD.GetSetting and PD.GetSetting("chatLevel")
+    if type(lvl) ~= "string" or not PD.CHAT_LEVELS[lvl] then lvl = "important" end
+    return lvl
+end
+
+-- Default category for a bare PD.Print(): a reply while a /pd command runs,
+-- an error when the text says so, otherwise detection/info chatter.
+function PD.ChatDefaultCategory(msg)
+    if (PD._inCommand or 0) > 0 then return "reply" end
+    local s = type(msg) == "string" and msg:lower() or ""
+    if s:find("error", 1, true) or s:find("failed", 1, true) then return "error" end
+    return "info"
+end
+
+function PD.ChatAllows(category)
+    local need = PD.CHAT_CATEGORY_MIN[category]
+    if need == nil then need = 2 end
+    if need < 0 then return true end
+    return (PD.CHAT_LEVELS[PD.GetChatLevel()] or 1) >= need
+end
+
+function PD.Chat(category, msg, prefix)
+    category = category or PD.ChatDefaultCategory(msg)
+    local st = PD.chatStats
+    st.byCategory[category] = (st.byCategory[category] or 0) + 1
+    if not PD.ChatAllows(category) then
+        st.suppressed = st.suppressed + 1
+        return false
+    end
+    st.shown = st.shown + 1
+    local line = (prefix or "|cff00ff00[PD]|r ") .. tostring(msg)
+    if DEFAULT_CHAT_FRAME and DEFAULT_CHAT_FRAME.AddMessage then
+        DEFAULT_CHAT_FRAME:AddMessage(line)
+    elseif print then
+        print(line)
+    end
+    return true
+end
+
+function PD.Print(msg, category)
+    return PD.Chat(category or PD.ChatDefaultCategory(msg), msg)
+end
+-- (through PD.Print, so anything that wraps PD.Print sees every line)
+function PD.ChatImportant(msg) return PD.Print(msg, "important") end
+function PD.ChatError(msg) return PD.Print(msg, "error") end
+function PD.Reply(msg) return PD.Print(msg, "reply") end
+
+-- Run fn as a command: every bare PD.Print inside counts as a reply.
+function PD.RunAsCommand(fn, ...)
+    PD._inCommand = (PD._inCommand or 0) + 1
+    local ok, err = pcall(fn, ...)
+    PD._inCommand = math.max(0, (PD._inCommand or 1) - 1)
+    if not ok then error(err, 0) end
 end
 
 function PD.Debug(msg)
+    if PD.debugMode then
+        DEFAULT_CHAT_FRAME:AddMessage("|cffff8800[PD-DEBUG]|r " .. tostring(msg))
+    end
 end
 
+----------------------------------------------------------------------
+-- Name normalization / alias helpers
+----------------------------------------------------------------------
 function PD.NormalizePlayerName(name)
     if not name then return nil end
     local s = tostring(name):gsub("^%s+", ""):gsub("%s+$", "")
@@ -77,15 +193,21 @@ local function BuildAliasSet(name)
     return set
 end
 
+-- v4.4.1: the direct hit (the hot path, e.g. KOS lookups per plate) allocates nothing; the alias
+-- set is only built when the direct lookups miss.
 function PD.FindSeenEnemyByName(name)
-    local aliasSet = BuildAliasSet(name)
-    if not next(aliasSet) then return nil, nil end
-
-    -- Fast path: direct lookup by exact provided key first.
+    if name == nil or (issecretvalue and issecretvalue(name)) then return nil, nil end
     local direct = PD.recentEnemies and PD.recentEnemies[name]
     if direct then
         return direct, direct.guid
     end
+    local g = PD.guidByName and PD.guidByName[name]
+    if g and PD.playersByGUID and PD.playersByGUID[g] then
+        return PD.playersByGUID[g], g
+    end
+
+    local aliasSet = BuildAliasSet(name)
+    if not next(aliasSet) then return nil, nil end
 
     -- Try exact and short names through guidByName.
     if PD.guidByName then
@@ -132,40 +254,105 @@ PD.topAlertActive = PD.topAlertActive or false
 PD.topAlertThrottle = PD.topAlertThrottle or {}
 PD.threatSoundThrottle = PD.threatSoundThrottle or {}
 
-function PD.PlayThreatAlertSound(kind, key, cooldown)
-    local now = time()
-    local throttleKey = tostring(kind or "threat") .. ":" .. tostring(key or "global")
-    local last = PD.threatSoundThrottle[throttleKey]
-    local minGap = cooldown or 20
-    if last and (now - last) < minGap then
+local SOUND_GROUP_ORDER = {
+    "detected", "kill", "death", "gank", "targeted", "threat", "special", "trap", "resurrect"
+}
+
+function PD.GetAlertSoundGroup(kind)
+    local groups = PD.ALERT_SOUND_GROUPS or {}
+    return groups[kind] or "threat"
+end
+
+function PD.IsValidSoundGroup(group)
+    if not group then return false end
+    if PD.DEFAULT_SOUND_GROUP_STYLES and PD.DEFAULT_SOUND_GROUP_STYLES[group] then
+        return true
+    end
+    local groups = PD.ALERT_SOUND_GROUPS or {}
+    return groups[group] ~= nil
+end
+
+function PD.GetSoundGroupOrder()
+    return SOUND_GROUP_ORDER
+end
+
+function PD.GetAvailableTextureThemes()
+    local themes = { "builtin" }
+    for themeName in pairs(PD.TEXTURE_THEME_FOLDERS or {}) do
+        themes[#themes + 1] = themeName
+    end
+    table.sort(themes)
+    return themes
+end
+
+function PD.IsValidTextureTheme(theme)
+    if not theme then return false end
+    if theme == "builtin" then return true end
+    return PD.TEXTURE_THEME_FOLDERS and PD.TEXTURE_THEME_FOLDERS[theme] ~= nil
+end
+
+function PD.GetConfiguredTextureTheme()
+    local settings = PD.db and PD.db.settings
+    if settings and settings.textureTheme then
+        return settings.textureTheme
+    end
+    return PD.DEFAULT_TEXTURE_THEME or "builtin"
+end
+
+function PD.SetTextureTheme(theme)
+    if not PD.IsValidTextureTheme or not PD.IsValidTextureTheme(theme) then
         return false
     end
-    PD.threatSoundThrottle[throttleKey] = now
+    PD.db.settings = PD.db.settings or {}
+    PD.db.settings.textureTheme = theme
+    return true
+end
 
-    local soundId
-    if kind == "ganker" then
-        soundId = (SOUNDKIT and SOUNDKIT.ALARM_CLOCK_WARNING_2) or 12866
-    elseif kind == "targeted_alliance_pvp" then
-        soundId = (SOUNDKIT and SOUNDKIT.ALARM_CLOCK_WARNING_3) or 12867
-    elseif kind == "trap" then
-        soundId = (SOUNDKIT and SOUNDKIT.ALARM_CLOCK_WARNING_2) or 12866
-    elseif kind == "special" then
-        soundId = (SOUNDKIT and SOUNDKIT.ALARM_CLOCK_WARNING_3) or 12867
-    elseif kind == "targeted" then
-        soundId = (SOUNDKIT and SOUNDKIT.ALARM_CLOCK_WARNING_1) or 12889
-    elseif kind == "ranged" then
-        soundId = (SOUNDKIT and SOUNDKIT.ALARM_CLOCK_WARNING_2) or 12866
-    elseif kind == "resurrect" then
-        soundId = (SOUNDKIT and SOUNDKIT.ALARM_CLOCK_WARNING_3) or 12867
-    else
-        soundId = (SOUNDKIT and SOUNDKIT.ALARM_CLOCK_WARNING_1) or 12889
+-- Sound side: the classic packs from Sounds.lua (PD.IsValidSoundTheme).
+function PD.GetAvailableUnifiedThemes()
+    local out = { "builtin" }
+    local textureThemes = PD.TEXTURE_THEME_FOLDERS or {}
+    for themeName in pairs(textureThemes) do
+        if PD.IsValidSoundTheme and PD.IsValidSoundTheme(themeName) then
+            out[#out + 1] = themeName
+        end
     end
+    table.sort(out)
+    return out
+end
 
-    local ok = pcall(PlaySound, soundId)
-    if not ok then
-        pcall(PlaySound, (SOUNDKIT and SOUNDKIT.ALARM_CLOCK_WARNING_2) or 12866)
+function PD.IsValidUnifiedTheme(theme)
+    if theme == "builtin" then return true end
+    return (PD.IsValidTextureTheme and PD.IsValidTextureTheme(theme))
+        and (PD.IsValidSoundTheme and PD.IsValidSoundTheme(theme))
+end
+
+function PD.SetUnifiedTheme(theme, clearOverrides)
+    if not PD.IsValidUnifiedTheme or not PD.IsValidUnifiedTheme(theme) then
+        return false
+    end
+    if PD.SetTextureTheme then
+        PD.SetTextureTheme(theme)
+    end
+    if PD.SetSoundTheme then
+        PD.SetSoundTheme(theme)
+    end
+    if clearOverrides and PD.ClearAllSoundThemeOverrides then
+        PD.ClearAllSoundThemeOverrides()
     end
     return true
+end
+
+function PD.ResolveTexturePath(textureKey, builtinPath)
+    local theme = PD.GetConfiguredTextureTheme and PD.GetConfiguredTextureTheme() or "builtin"
+    if theme ~= "builtin" then
+        local folder = PD.TEXTURE_THEME_FOLDERS and PD.TEXTURE_THEME_FOLDERS[theme]
+        local fileName = PD.ALERT_TEXTURE_FILES and PD.ALERT_TEXTURE_FILES[textureKey]
+        if folder and fileName then
+            return folder .. "\\" .. fileName
+        end
+    end
+    return builtinPath or ((PD.BUILTIN_TEXTURES and PD.BUILTIN_TEXTURES[textureKey]) or nil)
 end
 
 local function EnsureTopAlertFrame()
@@ -250,7 +437,7 @@ function PD.ShowTopAlert(key, title, subtitle, color, cooldown, duration)
         color = color,
         duration = duration or 3.0,
     })
-    PD.Debug("TopAlert queued: " .. tostring(title) .. " | " .. tostring(subtitle))
+    if PD.debugMode then PD.Debug("TopAlert queued: " .. tostring(title) .. " | " .. tostring(subtitle)) end
     PumpTopAlertQueue()
 end
 
@@ -283,6 +470,26 @@ function PD.GetToxicRecord(name, guid)
         return toxicPlayers[guid], guid
     end
 
+    -- v4.4.1: a name already known NOT to be on the list (for this list
+    -- version) skips the alias scan. Transient cache, wiped past 256 names.
+    local miss = PD.toxicMissCache
+    if not miss or miss.src ~= toxicPlayers or miss.gen ~= (PD.toxicGen or 0) then
+        miss = { src = toxicPlayers, gen = PD.toxicGen or 0, n = 0, names = {} }
+        PD.toxicMissCache = miss
+    end
+    local cacheable = guid ~= nil and type(name) == "string" and not (issecretvalue and issecretvalue(name))
+    if cacheable and miss.names[name] then return nil, nil end
+    local found, foundKey = PD.GetToxicRecordSlow(toxicPlayers, name)
+    if found then return found, foundKey end
+    if cacheable then
+        if miss.n >= 256 then miss.names = {}; miss.n = 0 end
+        miss.names[name] = true
+        miss.n = miss.n + 1
+    end
+    return nil, nil
+end
+
+function PD.GetToxicRecordSlow(toxicPlayers, name)
     local lookup = BuildToxicLookupNames(name)
     for k, rec in pairs(toxicPlayers) do
         if type(k) == "string" and lookup[k] then
@@ -320,10 +527,16 @@ end
 ----------------------------------------------------------------------
 -- Class color
 ----------------------------------------------------------------------
+local classColorCache = {}
 function PD.GetClassColor(class)
-    local colors = RAID_CLASS_COLORS[class]
+    if class == nil then return "|cffffffff" end
+    local s = classColorCache[class]
+    if s then return s end
+    local colors = RAID_CLASS_COLORS and RAID_CLASS_COLORS[class]
     if colors then
-        return string.format("|cff%02x%02x%02x", colors.r * 255, colors.g * 255, colors.b * 255)
+        s = string.format("|cff%02x%02x%02x", colors.r * 255, colors.g * 255, colors.b * 255)
+        if type(class) == "string" and #class < 24 then classColorCache[class] = s end   -- bounded: class tokens only
+        return s
     end
     return "|cffffffff"
 end
@@ -346,15 +559,30 @@ end
 ----------------------------------------------------------------------
 -- Check if unit is enemy player (opposite faction)
 ----------------------------------------------------------------------
+-- v4.3.6: every unit query here is secret-safe (UnitIsUnit can be a secret
+-- when unit comparison is restricted; a secret/failed answer is "unknown").
+local function SafeBool(fn, ...)
+    if type(fn) ~= "function" then return nil end
+    local ok, v = pcall(fn, ...)
+    if not ok or (IsSecretValue and IsSecretValue(v)) then return nil end
+    return v and true or false
+end
+local function SafeValue(fn, ...)
+    if type(fn) ~= "function" then return nil end
+    local ok, v = pcall(fn, ...)
+    if not ok or (IsSecretValue and IsSecretValue(v)) or v == nil then return nil end
+    return v
+end
+
 function PD.IsEnemyPlayer(unit)
-    if not UnitExists(unit) then return false end
-    if not UnitIsPlayer(unit) then return false end
+    if not SafeBool(UnitExists, unit) then return false end
+    if not SafeBool(UnitIsPlayer, unit) then return false end
 
     -- Never consider ourselves an enemy
-    if UnitIsUnit(unit, "player") then return false end
+    if SafeBool(UnitIsUnit, unit, "player") then return false end
 
-    local playerFaction = UnitFactionGroup and UnitFactionGroup("player") or nil
-    local unitFaction = UnitFactionGroup and UnitFactionGroup(unit) or nil
+    local playerFaction = SafeValue(UnitFactionGroup, "player")
+    local unitFaction = SafeValue(UnitFactionGroup, unit)
 
     -- Opposite-faction players can read as neutral in sanctuary/capital contexts.
     if playerFaction and unitFaction then
@@ -362,36 +590,37 @@ function PD.IsEnemyPlayer(unit)
     end
 
     -- Fallback: reaction 1-2 = hostile, 3-4 = neutral, 5+ = friendly.
-    local reaction = UnitReaction and UnitReaction(unit, "player") or nil
-    if reaction then
+    local reaction = SafeValue(UnitReaction, unit, "player")
+    if type(reaction) == "number" then
         return reaction <= 2
     end
 
-    return UnitIsEnemy and UnitIsEnemy(unit, "player") or false
+    if SafeBool(UnitCanAttack, "player", unit) then return true end
+    return SafeBool(UnitIsEnemy, unit, "player") or false
 end
 
 ----------------------------------------------------------------------
 -- Check if unit is friendly player (same faction)
 ----------------------------------------------------------------------
 function PD.IsFriendlyPlayer(unit)
-    if not UnitExists(unit) then return false end
-    if not UnitIsPlayer(unit) then return false end
+    if not SafeBool(UnitExists, unit) then return false end
+    if not SafeBool(UnitIsPlayer, unit) then return false end
 
     -- Skip ourselves
-    if UnitIsUnit(unit, "player") then return false end
+    if SafeBool(UnitIsUnit, unit, "player") then return false end
 
-    local playerFaction = UnitFactionGroup and UnitFactionGroup("player") or nil
-    local unitFaction = UnitFactionGroup and UnitFactionGroup(unit) or nil
+    local playerFaction = SafeValue(UnitFactionGroup, "player")
+    local unitFaction = SafeValue(UnitFactionGroup, unit)
     if playerFaction and unitFaction then
         return playerFaction == unitFaction
     end
 
-    local reaction = UnitReaction and UnitReaction(unit, "player") or nil
-    if reaction then
+    local reaction = SafeValue(UnitReaction, unit, "player")
+    if type(reaction) == "number" then
         return reaction >= 5
     end
 
-    return not (UnitIsEnemy and UnitIsEnemy(unit, "player") or false)
+    return not (SafeBool(UnitIsEnemy, unit, "player") or false)
 end
 
 ----------------------------------------------------------------------
@@ -415,24 +644,24 @@ local function GetHistoricalKnownLevel(guid, name)
     return nil
 end
 
+-- v4.4.1: closure-free (RecordEnemy runs per visible enemy per scan)
+local function ConsiderFirstSeen(firstSeen, firstSeenZone, ts, zone)
+    ts = tonumber(ts)
+    if not ts then return firstSeen, firstSeenZone end
+    if (not firstSeen) or ts < firstSeen then
+        return ts, zone or firstSeenZone
+    elseif (not firstSeenZone) and zone then
+        return firstSeen, zone
+    end
+    return firstSeen, firstSeenZone
+end
 local function ResolveFirstSeenData(existing, previousByGuid, previousByName, historicalFirstSeen, historicalFirstZone, now, currentZone)
     local firstSeen = existing and tonumber(existing.firstSeen) or nil
     local firstSeenZone = existing and existing.firstSeenZone or nil
 
-    local function Consider(ts, zone)
-        ts = tonumber(ts)
-        if not ts then return end
-        if (not firstSeen) or ts < firstSeen then
-            firstSeen = ts
-            firstSeenZone = zone or firstSeenZone
-        elseif (not firstSeenZone) and zone then
-            firstSeenZone = zone
-        end
-    end
-
-    Consider(previousByGuid and previousByGuid.firstSeen, previousByGuid and previousByGuid.firstSeenZone)
-    Consider(previousByName and previousByName.firstSeen, previousByName and previousByName.firstSeenZone)
-    Consider(historicalFirstSeen, historicalFirstZone)
+    firstSeen, firstSeenZone = ConsiderFirstSeen(firstSeen, firstSeenZone, previousByGuid and previousByGuid.firstSeen, previousByGuid and previousByGuid.firstSeenZone)
+    firstSeen, firstSeenZone = ConsiderFirstSeen(firstSeen, firstSeenZone, previousByName and previousByName.firstSeen, previousByName and previousByName.firstSeenZone)
+    firstSeen, firstSeenZone = ConsiderFirstSeen(firstSeen, firstSeenZone, historicalFirstSeen, historicalFirstZone)
 
     if not firstSeen then
         firstSeen = now
@@ -474,12 +703,13 @@ local function CountEncounterIfNew(canonical, now, currentZone)
     return shouldCount
 end
 
-function PD.RecordEnemy(name, guid, class, level, race)
-    if not name or not guid then
-        PD.Debug("RecordEnemy FAILED - name=" .. tostring(name) .. " guid=" .. tostring(guid))
+function PD.RecordEnemy(name, guid, class, level, race, realm)
+    if not IsUsableIdentity(name) or not IsUsableIdentity(guid) then
+        PD.Debug("RecordEnemy skipped because the player identity is unavailable")
         return
     end
 
+    guid = CanonicalPlayerGUID(guid)
     local now = time()
     local currentZone = PD.currentZone or GetRealZoneText() or "Unknown"
     local previousGuid = PD.guidByName and PD.guidByName[name]
@@ -535,15 +765,36 @@ function PD.RecordEnemy(name, guid, class, level, race)
             qualityCounts = {[0]=0, [1]=0, [2]=0, [3]=0, [4]=0, [5]=0}
         }
 
+        -- v4.4.1: saved gear/spec reach the session record here (the old 1 s worker pass walked
+        -- every saved gear record each second to do this)
+        local gd = PD.db and PD.db.gearData and PD.db.gearData[guid]
+        if type(gd) == "table" then
+            local rec = PD.playersByGUID[guid]
+            if gd.spec then rec.spec = gd.spec; rec.specDetectedAt = gd.inspectedAt end
+            if gd.avgIlvl then rec.avgIlvl = gd.avgIlvl; rec.gearScore = gd.totalScore; rec.gearType = gd.gearType end
+        end
+
         -- Check if we have cached spec detection
         if PD.detectedSpecs[guid] then
             PD.playersByGUID[guid].spec = PD.detectedSpecs[guid].spec
             PD.playersByGUID[guid].class = PD.detectedSpecs[guid].class
             PD.playersByGUID[guid].specDetectedAt = PD.detectedSpecs[guid].time
-            PD.Debug("New enemy: " .. name .. " with cached spec: " .. PD.detectedSpecs[guid].spec)
+            if PD.debugMode then PD.Debug("New enemy: " .. name .. " with cached spec: " .. PD.detectedSpecs[guid].spec) end
         else
-            PD.Debug("New enemy: " .. name .. " (" .. (race or "?") .. " " .. (class or "?") .. " lvl " .. (level or "?") .. ") - gear data defaults set")
+            if PD.debugMode then PD.Debug("New enemy: " .. name .. " (" .. (race or "?") .. " " .. (class or "?") .. " lvl " .. (level or "?") .. ") - gear data defaults set") end
         end
+    end
+
+    -- Cross-realm players: UnitName returns the realm separately. Keep it on the record
+    -- and index the realm-qualified name too, so "Name-Realm" strings (death recap,
+    -- honor messages, slash commands) resolve to the same GUID.
+    local record = PD.playersByGUID[guid]
+    if IsUsableIdentity(realm) and realm ~= "" then
+        record.realm = realm
+        record.fullName = name .. "-" .. realm
+        PD.guidByName[record.fullName] = guid
+    elseif not record.fullName then
+        record.fullName = name
     end
 
     -- Update name->GUID lookup
@@ -609,11 +860,12 @@ end
 -- Record friendly player with all available info
 ----------------------------------------------------------------------
 function PD.RecordFriendly(name, guid, class, level, race)
-    if not name or not guid then
-        PD.Debug("RecordFriendly FAILED - name=" .. tostring(name) .. " guid=" .. tostring(guid))
+    if not IsUsableIdentity(name) or not IsUsableIdentity(guid) then
+        PD.Debug("RecordFriendly skipped because the player identity is unavailable")
         return
     end
 
+    guid = CanonicalPlayerGUID(guid)
     local now = time()
     local currentZone = PD.currentZone or GetRealZoneText() or "Unknown"
     local previousGuid = PD.guidByName and PD.guidByName[name]
@@ -658,7 +910,7 @@ function PD.RecordFriendly(name, guid, class, level, race)
             gearType = "Unknown",
             qualityCounts = {[0]=0, [1]=0, [2]=0, [3]=0, [4]=0, [5]=0}
         }
-        PD.Debug("New friendly: " .. name .. " (" .. (race or "?") .. " " .. (class or "?") .. " lvl " .. (level or "?") .. ") - gear data defaults set")
+        if PD.debugMode then PD.Debug("New friendly: " .. name .. " (" .. (race or "?") .. " " .. (class or "?") .. " lvl " .. (level or "?") .. ") - gear data defaults set") end
     end
 
     -- Update name->GUID lookup
@@ -669,37 +921,148 @@ function PD.RecordFriendly(name, guid, class, level, race)
 end
 
 ----------------------------------------------------------------------
--- Check if unit is stealthed
+-- v4.5.4: who is the source of a stealth?
+-- PD.ClassifyStealthSource(unit [, guid]) -> "player" | "pet" | "other".
+-- Only "player" may feed stealth alerts, banners, sounds, chat, card tags,
+-- ghost-box labels and stealth memory (cast slots, stealthedEnemies).
+-- Pets, guardians, totems, companions and NPCs never do; they are only
+-- counted in PD.stealthSourceStats (numbers, no tables, no history).
+-- Order: unit token "*pet" / "*petN" -> pet; GUID type (Pet- -> pet,
+-- Creature- / Vehicle- -> pet when player-controlled, else other; any other
+-- non-Player- type -> other); a Player- GUID still needs UnitIsPlayer ~= false;
+-- with a secret / missing GUID: UnitIsOtherPlayersPet -> pet, UnitIsPlayer
+-- true -> player, anything unknown -> other. Never errors on secret values.
+-- GUID prefixes are matched with string.find (no strsplit: no garbage) and
+-- case-insensitively (canonical GUIDs are upper-case).
 ----------------------------------------------------------------------
-function PD.IsUnitStealthed(unit)
-    if not UnitExists(unit) then return false end
+----------------------------------------------------------------------
+-- v4.5.6: guarded anchoring. A point onto a frame we do not fully own (a
+-- nameplate, or a box anchored to one) can be refused by the client
+-- ("Line:SetEndPoint()(): Not allowed to depend on Frame"). Such calls go
+-- through PD.GuardedAnchor(feature, region, method, ...): tried with pcall;
+-- the first refusal switches that feature off for the session (noted once in
+-- /pd errors, listed in /pd live), so a refusal can never repeat every frame.
+----------------------------------------------------------------------
+PD.anchorGuard = PD.anchorGuard or { disabled = {}, refusals = 0 }
+function PD.GuardedAnchor(feature, region, method, ...)
+    local G = PD.anchorGuard
+    if G.disabled[feature] then return false end
+    local fn = region and region[method]
+    if type(fn) ~= "function" then return false end
+    local ok, err = pcall(fn, region, ...)
+    if ok then return true end
+    G.disabled[feature] = tostring(err)
+    G.refusals = G.refusals + 1
+    if PD.RecordAddonError then pcall(PD.RecordAddonError, "anchor:" .. tostring(feature), "switched off for this session: " .. tostring(err)) end
+    return false
+end
+function PD.AnchorGuardSummary()   -- for /pd live (built only on request)
+    local G, s = PD.anchorGuard, nil
+    for k in pairs(G.disabled) do s = s and (s .. ", " .. k) or k end
+    return s
+end
 
-    -- Check common stealth buffs
-    local stealthSpells = {
-        1784,   -- Stealth (Rogue)
-        5215,   -- Prowl (Druid)
-        66,     -- Invisibility (Mage)
-        32612,  -- Invisibility (Mage - greater)
-        58984,  -- Shadowmeld (Night Elf racial)
-    }
-
-
-
-    -- Use rawget to safely reference UnitBuff, fallback accepts same args
-    local unitBuff = rawget(_G, "UnitBuff") or function(unit, index)
-        return nil
+PD.stealthSourceStats = PD.stealthSourceStats or { pet = 0, other = 0, petSpell = 0 }
+local SSTATS = PD.stealthSourceStats
+local function SafeB(fn, ...)   -- true / false / nil (missing, error or secret)
+    if type(fn) ~= "function" then return nil end
+    local ok, v = pcall(fn, ...)
+    if not ok or (IsSecretValue and IsSecretValue(v)) then return nil end
+    return v and true or false
+end
+local function GuidKind(g)
+    if g == nil or (IsSecretValue and IsSecretValue(g)) or type(g) ~= "string" then return nil end
+    if string.find(g, "^[Pp][Ll][Aa][Yy][Ee][Rr]%-") then return "player" end
+    if string.find(g, "^[Pp][Ee][Tt]%-") then return "pet" end
+    if string.find(g, "^[Cc][Rr][Ee][Aa][Tt][Uu][Rr][Ee]%-") or string.find(g, "^[Vv][Ee][Hh][Ii][Cc][Ll][Ee]%-") then return "npc" end
+    return "otherguid"
+end
+PD.StealthGuidKind = GuidKind
+local function Controlled(unit)
+    return SafeB(UnitIsOtherPlayersPet, unit) == true or SafeB(UnitPlayerControlled, unit) == true
+end
+function PD.ClassifyStealthSource(unit, guid)
+    local hasUnit = type(unit) == "string" and not (IsSecretValue and IsSecretValue(unit))
+    if hasUnit and string.find(unit, "pet%d*$") then return "pet" end
+    if guid == nil and hasUnit and type(UnitGUID) == "function" then
+        local ok, g = pcall(UnitGUID, unit)
+        if ok then guid = g end
     end
+    local kind = GuidKind(guid)
+    if kind == "pet" then return "pet" end
+    if kind == "npc" then return (hasUnit and Controlled(unit)) and "pet" or "other" end
+    if kind == "otherguid" then return "other" end
+    if not hasUnit then return kind == "player" and "player" or "other" end
+    local isPlayer = SafeB(UnitIsPlayer, unit)
+    if isPlayer == false then return Controlled(unit) and "pet" or "other" end
+    if kind == "player" then return "player" end          -- Player- GUID, UnitIsPlayer true or unknown
+    if SafeB(UnitIsOtherPlayersPet, unit) == true then return "pet" end
+    if isPlayer == true then return "player" end
+    return "other"
+end
+-- count a rejected stealth source (debug only)
+function PD.NoteNonPlayerStealth(src)
+    if src == "pet" then SSTATS.pet = SSTATS.pet + 1 else SSTATS.other = SSTATS.other + 1 end
+end
 
-    for i = 1, 40 do
-        local name, _, _, _, _, _, _, _, _, spellId = unitBuff(unit, i)
-        if not name then break end
-        for _, stealthId in ipairs(stealthSpells) do
-            if spellId == stealthId then
-                return true, name
+-- Pet abilities that hide the PET (never a player stealth). IDs are standard
+-- WoW spell IDs; Forever's client data (wowsrc-forever, forever-api.json) has
+-- no spell table to confirm them, so the pet-only NAMES are matched as well.
+-- "Prowl" is shared with the druid ability: it is excluded by pet IDs only and
+-- otherwise gated by the caster being a player.
+PD.PET_STEALTH_SPELL_IDS = {
+    [7870] = "Lesser Invisibility",   -- Warlock succubus
+    [24450] = "Prowl", [24452] = "Prowl", [24453] = "Prowl",   -- Hunter pet (cat) ranks 1-3
+    [90328] = "Spirit Walk",          -- Hunter spirit beast
+    [4511] = "Phase Shift",           -- Warlock imp
+}
+PD.PET_STEALTH_NAMES = { ["lesser invisibility"] = true, ["spirit walk"] = true, ["phase shift"] = true }
+do
+    local getName = C_Spell and C_Spell.GetSpellName
+    for id, n in pairs(PD.PET_STEALTH_SPELL_IDS) do
+        if PD.PET_STEALTH_NAMES[n:lower()] and type(getName) == "function" then
+            local ok, loc = pcall(getName, id)
+            if ok and type(loc) == "string" and not (IsSecretValue and IsSecretValue(loc)) and loc ~= "" then
+                PD.PET_STEALTH_NAMES[loc:lower()] = true
             end
         end
     end
+end
+function PD.IsPetStealthSpell(spellID)
+    if spellID == nil or (IsSecretValue and IsSecretValue(spellID)) then return false end
+    return PD.PET_STEALTH_SPELL_IDS[spellID] ~= nil
+end
+function PD.IsPetOnlyStealthName(name)
+    if type(name) ~= "string" or (IsSecretValue and IsSecretValue(name)) then return false end
+    return PD.PET_STEALTH_NAMES[name:lower()] == true
+end
 
+----------------------------------------------------------------------
+-- Check if unit is stealthed (UnitBuff path; UnitBuff is absent on Forever,
+-- where the live path in LiveCombat.lua does this job)
+----------------------------------------------------------------------
+local STEALTH_SPELLS = {
+    [1784] = true,   -- Stealth (Rogue)
+    [5215] = true,   -- Prowl (Druid)
+    [66] = true,     -- Invisibility (Mage)
+    [32612] = true,  -- Invisibility (Mage - greater)
+    [58984] = true,  -- Shadowmeld (Night Elf racial)
+}
+function PD.IsUnitStealthed(unit)
+    if not UnitExists(unit) then return false end
+    local unitBuff = rawget(_G, "UnitBuff")
+    if not unitBuff then return false end
+    if PD.ClassifyStealthSource(unit) ~= "player" then return false end   -- v4.5.4: players only
+    for i = 1, 40 do
+        local name, _, _, _, _, _, caster, _, _, spellId = unitBuff(unit, i)
+        if not name then break end
+        if spellId ~= nil and not (issecretvalue and issecretvalue(spellId)) and STEALTH_SPELLS[spellId] then
+            -- an aura applied by the unit's pet is not the unit's own stealth
+            local fromPet = type(caster) == "string" and not (issecretvalue and issecretvalue(caster))
+                and SafeB(UnitIsUnit, caster, unit) == false and PD.ClassifyStealthSource(caster) == "pet"
+            if not fromPet then return true, name end
+        end
+    end
     return false
 end
 
@@ -708,12 +1071,22 @@ end
 ----------------------------------------------------------------------
 function PD.CheckStealthState(unit, name, guid)
     if not name or not guid then return end
+    local src = PD.ClassifyStealthSource(unit)   -- v4.5.4: pets / NPCs never enter stealth memory
+    if src ~= "player" then PD.NoteNonPlayerStealth(src); return end
 
     local enemy = PD.recentEnemies[name]
     if not enemy then return end
 
     local isStealthed, stealthName = PD.IsUnitStealthed(unit)
     local wasStealthed = enemy.isStealthed
+    -- v4.5.5: the first look only sets the baseline (an aura already there is
+    -- not "entering stealth"); only a later change alerts
+    if not enemy.stealthBaselined then
+        enemy.stealthBaselined = true
+        enemy.isStealthed = isStealthed and true or false
+        enemy.stealthSpell = isStealthed and stealthName or nil
+        return
+    end
 
     -- State changed: not stealthed -> stealthed
     if isStealthed and not wasStealthed then
@@ -728,7 +1101,7 @@ function PD.CheckStealthState(unit, name, guid)
             PD.stealthAlertCooldown[name] = nil
 
             local classColor = PD.GetClassColor(enemy.class or "UNKNOWN")
-            local msg = PD.ColorText("⚠ STEALTH ", 1, 0.5, 0) .. classColor .. name .. "|r"
+            local msg = PD.ColorText("STEALTH ", 1, 0.5, 0) .. classColor .. name .. "|r"
             if enemy.class then
                 msg = msg .. " (" .. enemy.class
                 if enemy.spec then
@@ -738,7 +1111,7 @@ function PD.CheckStealthState(unit, name, guid)
             end
 
             PD.Print(msg)
-            PlaySound(SOUNDKIT.ALARM_CLOCK_WARNING_3 or 12867)
+            if PD.PlayAlert then PD.PlayAlert("stealth") end   -- v4.5.0: alert sound router
         end
 
     -- State changed: stealthed -> not stealthed
@@ -748,7 +1121,7 @@ function PD.CheckStealthState(unit, name, guid)
         PD.stealthedEnemies[guid] = nil
         PD.stealthedEnemies[name] = nil
 
-        PD.Debug("Destealthed: " .. name)
+        if PD.debugMode then PD.Debug("Destealthed: " .. name) end
     end
 end
 
@@ -758,6 +1131,7 @@ end
 function PD.DetectPartialStealth(unit, name, guid)
     if not name or not guid then return end
     if not UnitExists(unit) then return end
+    -- v4.5.4: PD.IsUnitStealthed only answers true for a player source
 
     -- If we can see the nameplate but unit is not fully visible, they're partially spotted
     local isStealthed = PD.IsUnitStealthed(unit)
@@ -772,8 +1146,8 @@ function PD.DetectPartialStealth(unit, name, guid)
             local enemy = PD.recentEnemies[name]
             local classColor = enemy and PD.GetClassColor(enemy.class or "UNKNOWN") or "|cffffffff"
 
-            PD.Print(PD.ColorText("👁 SPOTTED ", 1, 1, 0) .. classColor .. name .. "|r" .. " (partially visible)")
-            PlaySound(SOUNDKIT.ALARM_CLOCK_WARNING_2 or 12867)
+            PD.Print(PD.ColorText("SPOTTED ", 1, 1, 0) .. classColor .. name .. "|r" .. " (partially visible)")
+            if PD.PlayAlert then PD.PlayAlert("stealth") end   -- v4.5.0: alert sound router
         end
     end
 end
@@ -783,6 +1157,24 @@ end
 ----------------------------------------------------------------------
 PD.playerIlvlCache = nil
 PD.playerIlvlCacheTime = 0
+-- v4.4.1: equipment slot / gear keyword lists are built once (not per call)
+PD.ILVL_SLOTS = { 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18 }
+local GEAR_SLOTS = { 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17 }
+local GEAR_PVP_KEYWORDS, GEAR_TIER_KEYWORDS, GEAR_DUNGEON_KEYWORDS
+local function LowerAll(t) for i = 1, #t do t[i] = string.lower(t[i]) end return t end
+GEAR_PVP_KEYWORDS = LowerAll({"Gladiator", "Vindicator", "Merciless", "Vengeful", "Brutal", "Guardian's", "Deadly", "Furious", "Relentless", "Wrathful"})
+GEAR_TIER_KEYWORDS = LowerAll({
+    -- T4/T5/T6
+    "justicar", "aldor", "incarnate", "cyclone", "warbringer", "demon stalker", "voidheart", "netherblade", "deathmantle",
+    "crystalforge", "avatar", "nordrassil", "cataclysm", "destroyer", "riftstalker", "rift stalker", "corruptor", "tirisfal",
+    "lightbringer", "absolution", "slayer's", "thunderheart", "onslaught", "gronnstalker", "skyshatter", "tempest",
+    -- T7/T8/T9/T10
+    "heroes'", "valorous", "redemption", "earthshatter", "dreamwalker", "bonescythe", "frostfire", "plagueheart", "dreadnaught", "cryptstalker", "scourgeborne",
+    "conqueror's aegis", "conqueror's worldbreaker", "conqueror's nightsong", "conqueror's terrorblade", "conqueror's kirin tor", "conqueror's deathbringer", "conqueror's siegebreaker", "conqueror's sanctification", "conqueror's scourgestalker", "conqueror's darkruned",
+    "hellscream's", "wrynn's", "thrall's", "khadgar's", "kel'thuzad's", "malfurion's", "nobundo's", "runetotem's", "garona's", "mekkatorque's", "sunstrider's", "velen's", "zabra's", "morgraine's", "thassarian's", "koltira's", "turalyon's", "liadrin's",
+    "sanctified", "lightsworn", "dark coven", "bloodmage", "scourgelord", "frost witch", "ymirjar", "ahn'kahar", "lasherweave", "shadowblade",
+})
+GEAR_DUNGEON_KEYWORDS = LowerAll({"Hallowed", "Incanter's", "Wastewalker", "Assassin's", "Doomplate", "Mana-Etched", "Moonchild", "Ebon Blade", "Overcaster", "Savage", "Undying", "Frostborne", "Runecaster", "Bloodsoul", "Runic"})
 
 function PD.GetPlayerAverageIlvl()
     local now = time()
@@ -792,39 +1184,18 @@ function PD.GetPlayerAverageIlvl()
         return PD.playerIlvlCache
     end
 
+    if PD.playerIlvlCache == false and (now - (PD.playerIlvlCacheTime or 0)) < 60 then return nil end   -- v4.4.1: negative cache
+
     local totalIlvl = 0
     local slotCount = 0
 
-    -- Equipment slots to check
-    local slots = {
-        1,  -- Head
-        2,  -- Neck
-        3,  -- Shoulder
-        5,  -- Chest
-        6,  -- Waist
-        7,  -- Legs
-        8,  -- Feet
-        9,  -- Wrist
-        10, -- Hands
-        11, -- Finger 1
-        12, -- Finger 2
-        13, -- Trinket 1
-        14, -- Trinket 2
-        15, -- Back
-        16, -- Main Hand
-        17, -- Off Hand
-        18, -- Ranged
-    }
-
-    for _, slotId in ipairs(slots) do
+    for _, slotId in ipairs(PD.ILVL_SLOTS) do
         local itemLink = GetInventoryItemLink("player", slotId)
         if itemLink then
             local ilvl = nil
 
 
-            -- Use only GetItemInfo (GetDetailedItemLevelInfo is deprecated)
-            local _, _, _, itemLevel = GetItemInfo(itemLink)
-            -- In modern WoW, GetItemInfo may return nil if not cached
+            local _, _, _, itemLevel = GetItemInfoCompat(itemLink)
             if itemLevel and itemLevel > 0 then
                 totalIlvl = totalIlvl + itemLevel
                 slotCount = slotCount + 1
@@ -833,6 +1204,8 @@ function PD.GetPlayerAverageIlvl()
     end
 
     if slotCount == 0 then
+        PD.playerIlvlCache = false
+        PD.playerIlvlCacheTime = now
         return nil
     end
 
@@ -842,7 +1215,7 @@ function PD.GetPlayerAverageIlvl()
     PD.playerIlvlCache = avgIlvl
     PD.playerIlvlCacheTime = now
 
-    PD.Debug("Player average ilvl: " .. avgIlvl .. " (" .. slotCount .. " slots)")
+    if PD.debugMode then PD.Debug("Player average ilvl: " .. avgIlvl .. " (" .. slotCount .. " slots)") end
 
     return avgIlvl
 end
@@ -857,33 +1230,15 @@ function PD.GetPlayerGearBreakdown()
         return PD.playerGearCache
     end
 
-    local slots = {1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17}
+    if PD.playerGearCache == false and PD.playerGearCacheTime and (now - PD.playerGearCacheTime) < 30 then return nil end
     local pvpGearCount = 0
     local tierGearCount = 0
     local totalItems = 0
     local qualityCounts = {[0]=0, [1]=0, [2]=0, [3]=0, [4]=0, [5]=0}
     local totalIlvl = 0
+    local pvpKeywords, tierKeywords, dungeonKeywords = GEAR_PVP_KEYWORDS, GEAR_TIER_KEYWORDS, GEAR_DUNGEON_KEYWORDS
 
-    -- PvP gear keywords
-    local pvpKeywords = {"Gladiator", "Vindicator", "Merciless", "Vengeful", "Brutal", "Guardian's", "Deadly", "Furious", "Relentless", "Wrathful"}
-
-    -- Tier set-name fragments across T4-T10
-    local tierKeywords = {
-        -- T4/T5/T6
-        "justicar", "aldor", "incarnate", "cyclone", "warbringer", "demon stalker", "voidheart", "netherblade", "deathmantle",
-        "crystalforge", "avatar", "nordrassil", "cataclysm", "destroyer", "riftstalker", "rift stalker", "corruptor", "tirisfal",
-        "lightbringer", "absolution", "slayer's", "thunderheart", "onslaught", "gronnstalker", "skyshatter", "tempest",
-        -- T7/T8/T9/T10
-        "heroes'", "valorous", "redemption", "earthshatter", "dreamwalker", "bonescythe", "frostfire", "plagueheart", "dreadnaught", "cryptstalker", "scourgeborne",
-        "conqueror's aegis", "conqueror's worldbreaker", "conqueror's nightsong", "conqueror's terrorblade", "conqueror's kirin tor", "conqueror's deathbringer", "conqueror's siegebreaker", "conqueror's sanctification", "conqueror's scourgestalker", "conqueror's darkruned",
-        "hellscream's", "wrynn's", "thrall's", "khadgar's", "kel'thuzad's", "malfurion's", "nobundo's", "runetotem's", "garona's", "mekkatorque's", "sunstrider's", "velen's", "zabra's", "morgraine's", "thassarian's", "koltira's", "turalyon's", "liadrin's",
-        "sanctified", "lightsworn", "dark coven", "bloodmage", "scourgelord", "frost witch", "ymirjar", "ahn'kahar", "lasherweave", "shadowblade",
-    }
-
-    -- Dungeon/Heroic sets to EXCLUDE
-    local dungeonKeywords = {"Hallowed", "Incanter's", "Wastewalker", "Assassin's", "Doomplate", "Mana-Etched", "Moonchild", "Ebon Blade", "Overcaster", "Savage", "Undying", "Frostborne", "Runecaster", "Bloodsoul", "Runic"}
-
-    for _, slotId in ipairs(slots) do
+    for _, slotId in ipairs(GEAR_SLOTS) do
         local itemLink = GetInventoryItemLink("player", slotId)
         if itemLink then
             totalItems = totalItems + 1
@@ -894,9 +1249,7 @@ function PD.GetPlayerGearBreakdown()
                 qualityCounts[quality] = qualityCounts[quality] + 1
             end
 
-            -- Get item level (GetDetailedItemLevelInfo is deprecated)
-            local _, _, _, itemLevel = GetItemInfo(itemLink)
-            -- In modern WoW, GetItemInfo may return nil if not cached
+            local _, _, _, itemLevel = GetItemInfoCompat(itemLink)
             if itemLevel and itemLevel > 0 then
                 totalIlvl = totalIlvl + itemLevel
             end
@@ -904,13 +1257,12 @@ function PD.GetPlayerGearBreakdown()
             -- Check for PvP gear
             local itemID = tonumber(itemLink:match("item:(%d+)"))
             if itemID then
-                -- Note: GetItemInfo is async in modern WoW; may return nil if not cached
-                local itemName = GetItemInfo(itemID)
+                local itemName = GetItemInfoCompat(itemID)
                 if itemName then
                     local lowerName = itemName:lower()
 
                     for _, keyword in ipairs(pvpKeywords) do
-                        if lowerName:find(keyword:lower(), 1, true) then
+                        if lowerName:find(keyword, 1, true) then
                             pvpGearCount = pvpGearCount + 1
                             break
                         end
@@ -919,7 +1271,7 @@ function PD.GetPlayerGearBreakdown()
                     -- Check for tier gear (EXCLUDE dungeon sets first)
                     local isDungeonSet = false
                     for _, dungeonKeyword in ipairs(dungeonKeywords) do
-                        if lowerName:find(dungeonKeyword:lower(), 1, true) then
+                        if lowerName:find(dungeonKeyword, 1, true) then
                             isDungeonSet = true
                             break
                         end
@@ -928,7 +1280,7 @@ function PD.GetPlayerGearBreakdown()
                     -- Only count as tier if NOT a dungeon set
                     if not isDungeonSet then
                         for _, keyword in ipairs(tierKeywords) do
-                            if lowerName:find(keyword:lower(), 1, true) then
+                            if lowerName:find(keyword, 1, true) then
                                 tierGearCount = tierGearCount + 1
                                 break
                             end
@@ -940,6 +1292,8 @@ function PD.GetPlayerGearBreakdown()
     end
 
     if totalItems == 0 then
+        PD.playerGearCache = false
+        PD.playerGearCacheTime = now
         return nil
     end
 
@@ -1002,7 +1356,7 @@ function PD.CalculateGearAdvantage(enemyName)
     -- CRITICAL: Only use gear data if it's been actually inspected (not default values)
     -- avgIlvl = 0 means default/uninspected, avgIlvl > 0 means real data
     if not enemyGear or not enemyGear.avgIlvl or enemyGear.avgIlvl == 0 then
-        PD.Debug("CalculateGearAdvantage: No valid gear data for " .. enemyName .. " (not inspected yet)")
+        if PD.debugMode then PD.Debug("CalculateGearAdvantage: No valid gear data for " .. enemyName .. " (not inspected yet)") end
         return 0
     end
 
@@ -1104,4 +1458,5 @@ function PD.CalculateGearAdvantage(enemyName)
     return gearAdj
 end
 
-
+-- v4.3.7: load marker (last line; missing in /pd selftest = this file stopped with an error)
+do local pd = _G.PlayerDetector; if pd and pd.MarkFileLoaded then pd.MarkFileLoaded("Utils.lua") end end
