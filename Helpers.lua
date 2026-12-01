@@ -1,14 +1,24 @@
 local _, NS = ...
 
+-- Export helper namespace for cross-file wiring
 _G.PlayerDetectorHelpers = NS
+----------------------------------------------------------------------
+-- Player GUID normalization (for PvP record keys)
+----------------------------------------------------------------------
 function NS.NormalizePlayerGUID(guid)
     if not guid then return nil end
     return tostring(guid):upper()
 end
+-- Ensure global marker data table exists
 if not _G.PD_PvPKillMarkerData then
     _G.PD_PvPKillMarkerData = {}
 end
+-- Ensure PD_PREFIX is defined
 PD_PREFIX = PD_PREFIX or "|cff99ccff[PlayerDetector]|r "
+----------------------------------------------------------------------
+-- PlayerDetector  v2.0
+-- Helpers.lua — Utility functions shared across modules.
+----------------------------------------------------------------------
 
 local str_format     = NS.str_format or (string and string.format) or (_G.string and _G.string.format)
 local math_floor     = NS.math_floor or math.floor
@@ -20,6 +30,7 @@ local UnitHealthMax  = NS.UnitHealthMax or _G.UnitHealthMax
 local C_NamePlate    = NS.C_NamePlate or _G.C_NamePlate
 local band           = NS.band or (_G.bit and _G.bit.band)
 
+----------------------------------------------------------------------
 local PD_PREFIX = "|cff00ccff[PD]|r "
 
 function NS.ColorText(text, r, g, b)
@@ -30,6 +41,8 @@ function NS.ColorText(text, r, g, b)
 end
 
 function NS.PrintMsg(msg)
+    local pdc = _G.PlayerDetector   -- v4.4.0: categorized chat router (Utils.lua)
+    if pdc and pdc.Chat then return pdc.Chat(nil, msg, PD_PREFIX) end
     if DEFAULT_CHAT_FRAME then
         DEFAULT_CHAT_FRAME:AddMessage(PD_PREFIX .. msg)
     else
@@ -37,7 +50,14 @@ function NS.PrintMsg(msg)
     end
 end
 
+local PD_DEBUG_PREFIX = "|cffff8800[PD-DBG]|r "
 function NS.DebugMsg(msg)
+    if not NS.debugMode then return end
+    if DEFAULT_CHAT_FRAME then
+        DEFAULT_CHAT_FRAME:AddMessage(PD_DEBUG_PREFIX .. tostring(msg))
+    else
+        print(PD_DEBUG_PREFIX .. tostring(msg))
+    end
 end
 
 function NS.ShortTime(epoch)
@@ -59,6 +79,7 @@ function NS.GetReaction(unit)
     return "neutral"
 end
 
+-- Cache class-color escape strings
 local classColorCache = {}
 function NS.ClassColor(englishClass)
     local cached = classColorCache[englishClass]
@@ -150,11 +171,8 @@ end
 
 -- Add a map marker (waypoint) at the given mapID, x, y, with an optional label
 function NS.AddMapMarker(mapID, x, y, label)
-    if not mapID or not x or not y or not C_Map or not C_Map.SetUserWaypoint or not C_Map.CanSetUserWaypoint then
-        return false
-    end
-    if not C_Map.CanSetUserWaypoint() then
-        NS.PrintMsg("Cannot set map marker: waypoints not supported on this map.")
+    -- C_Map.CanSetUserWaypoint does not exist on Forever; rely on SetUserWaypoint's result instead.
+    if not mapID or not x or not y or not C_Map or not C_Map.SetUserWaypoint then
         return false
     end
     local UiMapPointMixin = rawget(_G, 'UiMapPointMixin')
@@ -163,7 +181,11 @@ function NS.AddMapMarker(mapID, x, y, label)
         return false
     end
     local point = UiMapPointMixin:CreateFromCoordinates(mapID, x, y)
-    C_Map.SetUserWaypoint(point)
+    local okSet, wasSet = pcall(C_Map.SetUserWaypoint, point)
+    if not okSet or wasSet == false then
+        NS.PrintMsg("Cannot set map marker: waypoints not supported on this map.")
+        return false
+    end
     if C_SuperTrack and C_SuperTrack.SetSuperTrackedUserWaypoint then
         C_SuperTrack.SetSuperTrackedUserWaypoint(true)
     end
@@ -189,13 +211,9 @@ function NS.AddPvPKillMarker(mapID, x, y, enemyName)
     local label = "PvP Kill: " .. (enemyName or "Unknown")
 
     -- Check if C_Map APIs are available
-    if not C_Map or not C_Map.SetUserWaypoint or not C_Map.CanSetUserWaypoint then
+    -- C_Map.CanSetUserWaypoint does not exist on Forever; the pcall'd SetUserWaypoint below reports failure.
+    if not C_Map or not C_Map.SetUserWaypoint then
         NS.PrintMsg("Cannot set PvP kill marker: C_Map API unavailable (Classic version?)")
-        return false
-    end
-
-    if not C_Map.CanSetUserWaypoint() then
-        NS.PrintMsg("Cannot set map marker: waypoints not supported on this map.")
         return false
     end
 
@@ -244,36 +262,72 @@ end
 ----------------------------------------------------------------------
 -- Tracks and retrieves PvP kill/death stats for enemy players
 local PD = _G.PlayerDetector
-local function GetOrCreatePvPRecord(guid)
-    if not PD or not PD.db or not guid then return nil end
+local function IsUsablePlayerIdentity(value)
+    return not (issecretvalue and issecretvalue(value)) and value ~= nil
+end
+
+function NS.GetPvPRecordKey(guid, name)
+    if IsUsablePlayerIdentity(guid) then
+        return NS.NormalizePlayerGUID(guid)
+    end
+
+    if not IsUsablePlayerIdentity(name) then return nil end
+    local normalizedName = tostring(name):gsub("^%s+", ""):gsub("%s+$", "")
+    if normalizedName == "" then return nil end
+    return "NAME:" .. string.upper(normalizedName)
+end
+
+local function GetOrCreatePvPRecord(guid, name)
+    if not PD or not PD.db then return nil end
     PD.db.pvpRecord = PD.db.pvpRecord or {}
-    local norm = NS.NormalizePlayerGUID(guid)
-    local record = PD.db.pvpRecord[norm]
+    local key = NS.GetPvPRecordKey(guid, name)
+    if not key then return nil end
+    local record = PD.db.pvpRecord[key]
     if not record then
-        record = { killedUs = 0, weKilled = 0, reasons = {}, guid = norm }
-        PD.db.pvpRecord[norm] = record
+        record = { killedUs = 0, weKilled = 0, reasons = {}, guid = key }
+        PD.db.pvpRecord[key] = record
     end
     return record
+end
+
+local variantCache, variantN = {}, 0
+local function NameVariants(name)
+    if not IsUsablePlayerIdentity(name) then return nil end
+    local v = type(name) == "string" and variantCache[name]
+    if v then return v[1], v[2], v[3], v[4], v[5], v[6] end
+    local nameKey = NS.GetPvPRecordKey(nil, name)
+    local shortName = string.match(name, "^[^-]+") or name
+    local upperName = string.upper(name)
+    local upperShort = string.upper(shortName)
+    local lowerName = string.lower(name)
+    local lowerShort = string.lower(shortName)
+    if type(name) == "string" then
+        if variantN >= 256 then variantCache = {}; variantN = 0 end
+        variantCache[name] = { nameKey or false, shortName, upperName, upperShort, lowerName, lowerShort }
+        variantN = variantN + 1
+    end
+    return nameKey, shortName, upperName, upperShort, lowerName, lowerShort
 end
 
 local function GetPvPRecordByGuidOrName(guid, name)
     if not PD or not PD.db or not PD.db.pvpRecord then return nil, nil end
 
     local pvp = PD.db.pvpRecord
-    local norm = guid and NS.NormalizePlayerGUID(guid) or nil
-    local shortName = name and (string.match(name, "^[^-]+") or name) or nil
-    local upperName = name and string.upper(name) or nil
-    local upperShort = shortName and string.upper(shortName) or nil
-    local lowerName = name and string.lower(name) or nil
-    local lowerShort = shortName and string.lower(shortName) or nil
+    local norm = IsUsablePlayerIdentity(guid) and NS.NormalizePlayerGUID(guid) or nil
 
     if norm and pvp[norm] then
         return pvp[norm], norm
     end
-    if guid and pvp[guid] then
+    if IsUsablePlayerIdentity(guid) and pvp[guid] then
         return pvp[guid], guid
     end
-    if name and pvp[name] then
+    -- v4.4.1: the name variants are derived only after the GUID lookups
+    -- missed, and cached per name (transient, wiped past 256 names).
+    local nameKey, shortName, upperName, upperShort, lowerName, lowerShort = NameVariants(name)
+    if nameKey and pvp[nameKey] then
+        return pvp[nameKey], nameKey
+    end
+    if IsUsablePlayerIdentity(name) and pvp[name] then
         return pvp[name], name
     end
     if shortName and pvp[shortName] then
@@ -292,7 +346,7 @@ local function GetPvPRecordByGuidOrName(guid, name)
         return pvp[lowerShort], lowerShort
     end
 
-    return nil, norm or guid
+    return nil, norm or (IsUsablePlayerIdentity(guid) and guid or nil)
 end
 
 NS.GetPvPRecordByGuidOrName = GetPvPRecordByGuidOrName
@@ -330,17 +384,18 @@ function NS.PrintPvPStats(name, guid, context)
 end
 
 function NS.RecordPvPKill(enemyName, enemyClass, enemyLevel, guid)
-    if not guid then guid = UnitGUID and UnitGUID("target") or nil end
-    if not guid and NS.lastEnemyGUID then guid = NS.lastEnemyGUID end
-    if not guid then return false end
+    if not IsUsablePlayerIdentity(guid) then guid = UnitGUID and UnitGUID("target") or nil end
+    if not IsUsablePlayerIdentity(guid) and IsUsablePlayerIdentity(NS.lastEnemyGUID) then guid = NS.lastEnemyGUID end
+    local safeGuid = IsUsablePlayerIdentity(guid) and guid or nil
+    if not safeGuid and not IsUsablePlayerIdentity(enemyName) then return false end
 
     -- Get enemy spec from playersByGUID
     local enemySpec = nil
-    if PD and PD.playersByGUID and PD.playersByGUID[guid] then
-        enemySpec = PD.playersByGUID[guid].spec
+    if safeGuid and PD and PD.playersByGUID and PD.playersByGUID[safeGuid] then
+        enemySpec = PD.playersByGUID[safeGuid].spec
     end
 
-    local rec = GetOrCreatePvPRecord(guid)
+    local rec = GetOrCreatePvPRecord(safeGuid, enemyName)
     if not rec then return false end
     rec.weKilled = (rec.weKilled or 0) + 1
     local now = time()
@@ -385,16 +440,16 @@ function NS.RecordPvPKill(enemyName, enemyClass, enemyLevel, guid)
         streak = rec.streak or 0,
         killsInZone = rec.killsByZone and rec.killsByZone[zone] or 1,
         enemy = enemyName,
-        guid = guid
+        guid = safeGuid
     }
     if not rec.reasons then rec.reasons = {} end
     table.insert(rec.reasons, 1, entry)
-    while rec.reasons and #rec.reasons > 20 do table.remove(rec.reasons) end
+    -- v4.4.1 retention policy: persisted history is never capped, pruned or aged out.
     -- Log to global PvP kill log with enhanced data
     if PD and PD.db then
         local killLogEntry = {
             enemy = enemyName,
-            enemyGuid = guid,
+            enemyGuid = safeGuid,
             enemyClass = enemyClass,
             enemySpec = enemySpec,
             enemyLevel = enemyLevel,
@@ -409,7 +464,7 @@ function NS.RecordPvPKill(enemyName, enemyClass, enemyLevel, guid)
         }
         PD.db.pvpKillLog = PD.db.pvpKillLog or {}
         table.insert(PD.db.pvpKillLog, 1, killLogEntry)
-        while #PD.db.pvpKillLog > 100 do table.remove(PD.db.pvpKillLog) end
+        -- v4.4.1 retention policy: persisted history is never capped, pruned or aged out.
     end
 
     -- Chat announcement
@@ -418,16 +473,17 @@ function NS.RecordPvPKill(enemyName, enemyClass, enemyLevel, guid)
     end
 
     -- Always show PvP record in default chat on kill
-    NS.PrintPvPStats(enemyName, guid, "kill")
+    NS.PrintPvPStats(enemyName, safeGuid, "kill")
 
     return true
 end
 
 function NS.GetPvPStatsString(guid)
-    if not guid then guid = UnitGUID and UnitGUID("target") or nil end
-    if not guid and NS.lastEnemyGUID then guid = NS.lastEnemyGUID end
-    if not guid then return nil end
-    local rec = GetPvPRecordByGuidOrName(guid, nil)
+    local targetName = UnitName and UnitName("target") or nil
+    if not IsUsablePlayerIdentity(guid) then guid = UnitGUID and UnitGUID("target") or nil end
+    if not IsUsablePlayerIdentity(guid) and IsUsablePlayerIdentity(NS.lastEnemyGUID) then guid = NS.lastEnemyGUID end
+    if not IsUsablePlayerIdentity(guid) and not IsUsablePlayerIdentity(targetName) then return nil end
+    local rec = GetPvPRecordByGuidOrName(guid, targetName)
     if rec then
         return "PvP: " .. (rec.weKilled or 0) .. " kills / " .. (rec.killedUs or 0) .. " deaths"
     end
@@ -443,3 +499,6 @@ end
 if PD then
     -- (Moved to Core.lua for guaranteed assignment after all modules loaded)
 end
+
+-- v4.3.7: load marker (last line; missing in /pd selftest = this file stopped with an error)
+do local pd = _G.PlayerDetector; if pd and pd.MarkFileLoaded then pd.MarkFileLoaded("Helpers.lua") end end

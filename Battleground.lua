@@ -1,3 +1,8 @@
+----------------------------------------------------------------------
+-- PlayerDetector  v2.0
+-- Battleground.lua — BG-specific idle-player callout.
+----------------------------------------------------------------------
+
 local _, NS = ...
 
 local time          = NS.time
@@ -11,6 +16,7 @@ local GetSubZoneText = NS.GetSubZoneText
 local GetZoneText   = NS.GetZoneText
 local SendChatMessage = NS.SendChatMessage
 
+----------------------------------------------------------------------
 function NS.CalloutBGIdle(enemyName, enemyClass, enemyLevel)
     if not NS.inBattleground then return end
     local now = time()

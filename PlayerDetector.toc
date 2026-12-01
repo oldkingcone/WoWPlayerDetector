@@ -1,14 +1,19 @@
-## Interface: 11506
+## Interface: 16001
 ## Title: Player Detector
-## Notes: Detects enemy players, tracks kills/ganks, highlights nameplates, and calculates threat scores.
-## Author: Oldkingcone
-## Version: 4.1.0
+## Notes: Detects enemy players, tracks kills/ganks, highlights nameplates, and calculates threat scores. |cff00ff00ENHANCED|r
+## Author: You
+## Version: 4.5.6
+## IconTexture: Interface\AddOns\PlayerDetector\Media\MinimapIcon
 ## SavedVariables: PlayerDetectorDB
-## OptionalDeps: LibStub
+## OptionalDeps: LibStub, OpenMap
+## AddonCompartmentFunc: PlayerDetector_OnAddonCompartmentClick
+## AddonCompartmentFuncOnEnter: PlayerDetector_OnAddonCompartmentEnter
+## AddonCompartmentFuncOnLeave: PlayerDetector_OnAddonCompartmentLeave
 
 Core.lua
 Helpers.lua
 Utils.lua
+Driver.lua
 SpecCodex.lua
 Highlight.lua
 Tooltip.lua
@@ -18,5 +23,28 @@ Detection.lua
 Toxic.lua
 PvP.lua
 MapMarkers.lua
+MapPinTemplates.xml
 KillNotification.lua
+ForeverAttribution.lua
+Rivals.lua
+Sounds.lua
+Appearance.lua
+Banner.lua
+CardStack.lua
+CardFocus.lua
+KOS.lua
+GankTracker.lua
+GankReport.lua
+GankMap.lua
+GankersDialog.lua
+Census.lua
+SharedKOS.lua
+StatsWindow.lua
+OptionsPanel.lua
+ConfigWindow.lua
+MinimapButton.lua
+LiveCombat.lua
+Radar.lua
+DetectionRange.lua
+SelfTest.lua
 Commands.lua

@@ -1,6 +1,6 @@
 ----------------------------------------------------------------------
 -- PlayerDetector  v4.0
--- SpecCodex.lua — TBC talent-tree spell codex for spec detection,
+-- SpecCodex.lua — Forever talent-tree and spell codex for spec detection,
 --                 spec icon paths, and threat-score matchup table.
 ----------------------------------------------------------------------
 
@@ -9,6 +9,31 @@ if not PD then error("PlayerDetector core not loaded before SpecCodex.lua!") end
 
 -- Spec detection cache
 PD.detectedSpecs = {}
+
+-- Forever keeps the original nine classes and three-tree structure, but its
+-- talent assignments evolve independently from the TBC/WotLK client data.
+-- Inspected tree names are therefore authoritative; spell evidence only
+-- fills gaps when an inspected unit is no longer available.
+PD.FOREVER_SPEC_CODEX = true
+PD.FOREVER_SPEC_ALIASES = {
+    ["DRUID:Feral Combat"] = "Feral",
+    ["DRUID:Wild Combat"] = "Feral",
+}
+PD.FOREVER_SPELL_TO_SPEC = {
+    ["Improved Whirlwind"] = { class = "WARRIOR", spec = "Fury" },
+    ["Lacerating Strikes"] = { class = "HUNTER", spec = "Survival" },
+    ["Fingers of Frost"] = { class = "MAGE", spec = "Frost" },
+    ["Prayer of Mending"] = { class = "PRIEST", spec = "Holy" },
+    ["Incinerate"] = { class = "WARLOCK", spec = "Destruction" },
+    ["Unsealed Wrath"] = { class = "PALADIN", spec = "Retribution" },
+    ["Primal Bite"] = { class = "DRUID", spec = "Feral" },
+    ["Rage of the Farseer"] = { class = "SHAMAN", spec = "Enhancement" },
+}
+
+function PD.NormalizeForeverSpec(class, spec)
+    if not spec then return nil end
+    return PD.FOREVER_SPEC_ALIASES[(class or "") .. ":" .. spec] or spec
+end
 
 ----------------------------------------------------------------------
 -- Spec-specific auras (buffs that only specific specs can have)
@@ -174,6 +199,7 @@ end
 ----------------------------------------------------------------------
 -- Detect spec from unit auras (buffs/debuffs) - OPTIMIZED
 ----------------------------------------------------------------------
+local AURA_RESCAN = 10
 function PD.DetectSpecFromAura(unit, name, guid)
     if not unit or not name or not UnitIsPlayer(unit) then return end
 
@@ -184,11 +210,22 @@ function PD.DetectSpecFromAura(unit, name, guid)
     if playerData and playerData.spec and playerData.spec ~= "Unknown" then
         return playerData.spec, playerData.class
     end
+    -- v4.4.1: a player whose buffs showed no spec aura is re-scanned at most
+    -- every AURA_RESCAN seconds (not on every 2 s scan); each aura read
+    -- allocates a table in the client. Stamp lives on the session record.
+    local nowT = GetTime()
+    if playerData and playerData._auraScanAt and (nowT - playerData._auraScanAt) < AURA_RESCAN then return end
+    if playerData then playerData._auraScanAt = nowT end
 
     -- Fast aura scan - only scan up to 20 buffs (most important buffs are first)
     for i = 1, 20 do
-        local auraName = UnitBuff(unit, i)
-        if not auraName then break end
+        -- UnitBuff does not exist on the Forever client (calling it threw on the first
+        -- unknown-spec player and aborted the whole 2s nameplate scan). Use C_UnitAuras
+        -- and skip secret aura names (restricted units in combat).
+        local auraData = C_UnitAuras and C_UnitAuras.GetBuffDataByIndex and C_UnitAuras.GetBuffDataByIndex(unit, i)
+        if not auraData or (issecretvalue and issecretvalue(auraData)) then break end
+        local auraName = auraData.name
+        if (issecretvalue and issecretvalue(auraName)) or auraName == nil then break end
 
         local specData = PD.AURA_TO_SPEC[auraName]
         if specData then
@@ -199,7 +236,7 @@ function PD.DetectSpecFromAura(unit, name, guid)
             if enemy and (not enemy.spec or enemy.spec == "Unknown") then
                 -- VALIDATE: Only update if class matches (prevent cross-class contamination)
                 if enemy.class and enemy.class ~= auraClass then
-                    PD.Debug("Aura spec detection REJECTED: " .. name .. " is " .. enemy.class .. " but aura " .. auraName .. " is for " .. auraClass)
+                    if PD.debugMode then PD.Debug("Aura spec detection REJECTED: " .. name .. " is " .. enemy.class .. " but aura " .. auraName .. " is for " .. auraClass) end
                     -- Continue scanning other auras
                 else
                     enemy.spec = detected
@@ -208,7 +245,7 @@ function PD.DetectSpecFromAura(unit, name, guid)
                         enemy.class = auraClass
                     end
                     enemy.specDetectedAt = time()  -- Track detection time
-                    PD.Debug("Spec from aura: " .. name .. " = " .. detected)
+                    if PD.debugMode then PD.Debug("Spec from aura: " .. name .. " = " .. detected) end
                     if enemy.inRange then
                         PD.UpdateNameplateText(unit, true)
                         -- IMMEDIATELY refresh highlight with new spec
@@ -221,7 +258,7 @@ function PD.DetectSpecFromAura(unit, name, guid)
             elseif friendly and (not friendly.spec or friendly.spec == "Unknown") then
                 -- VALIDATE: Only update if class matches (prevent cross-class contamination)
                 if friendly.class and friendly.class ~= auraClass then
-                    PD.Debug("Aura spec detection REJECTED: " .. name .. " is " .. friendly.class .. " but aura " .. auraName .. " is for " .. auraClass)
+                    if PD.debugMode then PD.Debug("Aura spec detection REJECTED: " .. name .. " is " .. friendly.class .. " but aura " .. auraName .. " is for " .. auraClass) end
                     -- Continue scanning other auras
                 else
                     friendly.spec = detected
@@ -230,7 +267,7 @@ function PD.DetectSpecFromAura(unit, name, guid)
                         friendly.class = auraClass
                     end
                     friendly.specDetectedAt = time()  -- Track detection time
-                    PD.Debug("Friendly spec from aura: " .. name .. " = " .. detected)
+                    if PD.debugMode then PD.Debug("Friendly spec from aura: " .. name .. " = " .. detected) end
                     PD.UpdateNameplateText(unit, false)
                     return detected, friendly.class
                 end
@@ -276,7 +313,7 @@ function PD.DetectSpecFromSpell(guid, name, spellName)
         return  -- Already detected, skip
     end
 
-    local specData = PD.SPELL_TO_SPEC[spellName]
+    local specData = PD.FOREVER_SPELL_TO_SPEC[spellName] or PD.SPELL_TO_SPEC[spellName]
     if not specData then return end
 
     local detected = specData.spec
@@ -286,7 +323,7 @@ function PD.DetectSpecFromSpell(guid, name, spellName)
     if enemy and (not enemy.spec or enemy.spec == "Unknown") then
         -- VALIDATE: Only update if class matches (prevent cross-class contamination)
         if enemy.class and enemy.class ~= spellClass then
-            PD.Debug("Spec detection REJECTED: " .. name .. " is " .. enemy.class .. " but spell " .. spellName .. " is for " .. spellClass)
+            if PD.debugMode then PD.Debug("Spec detection REJECTED: " .. name .. " is " .. enemy.class .. " but spell " .. spellName .. " is for " .. spellClass) end
             return
         end
 
@@ -296,12 +333,12 @@ function PD.DetectSpecFromSpell(guid, name, spellName)
             enemy.class = spellClass
         end
         enemy.specDetectedAt = time()  -- Track detection time
-        PD.Debug("Spec from spell: " .. name .. " = " .. detected .. " (" .. spellName .. ")")
+        if PD.debugMode then PD.Debug("Spec from spell: " .. name .. " = " .. detected .. " (" .. spellName .. ")") end
         -- Update nameplate if in range
         if enemy.inRange then
             for i = 1, 40 do
                 local unit = "nameplate" .. i
-                if UnitExists(unit) and UnitName(unit) == name then
+                if UnitExists(unit) and PD.SafeUnitName(unit) == name then
                     PD.UpdateNameplateText(unit, true)
                     PD.ShowHighlight(unit)  -- Refresh highlight with spec info
                     return
@@ -312,7 +349,7 @@ function PD.DetectSpecFromSpell(guid, name, spellName)
         -- Cache for untracked players (sanctuary zones)
         if not PD.detectedSpecs[guid] then
             PD.detectedSpecs[guid] = { spec = detected, class = spellClass, time = time() }
-            PD.Debug("Spec cached: " .. name .. " = " .. detected)
+            if PD.debugMode then PD.Debug("Spec cached: " .. name .. " = " .. detected) end
         end
     end
 
@@ -320,7 +357,7 @@ function PD.DetectSpecFromSpell(guid, name, spellName)
     if friendly and (not friendly.spec or friendly.spec == "Unknown") then
         -- VALIDATE: Only update if class matches (prevent cross-class contamination)
         if friendly.class and friendly.class ~= spellClass then
-            PD.Debug("Spec detection REJECTED: " .. name .. " is " .. friendly.class .. " but spell " .. spellName .. " is for " .. spellClass)
+            if PD.debugMode then PD.Debug("Spec detection REJECTED: " .. name .. " is " .. friendly.class .. " but spell " .. spellName .. " is for " .. spellClass) end
             return
         end
 
@@ -330,10 +367,10 @@ function PD.DetectSpecFromSpell(guid, name, spellName)
             friendly.class = spellClass
         end
         friendly.specDetectedAt = time()  -- Track detection time
-        PD.Debug("Friendly spec from spell: " .. name .. " = " .. detected)
+        if PD.debugMode then PD.Debug("Friendly spec from spell: " .. name .. " = " .. detected) end
         for i = 1, 40 do
             local unit = "nameplate" .. i
-            if UnitExists(unit) and UnitName(unit) == name then
+            if UnitExists(unit) and PD.SafeUnitName(unit) == name then
                 PD.UpdateNameplateText(unit, false)
                 return
             end
@@ -602,6 +639,18 @@ function PD.ClassifySpec(class, trees)
     local totalPts = pts[1] + pts[2] + pts[3]
     if totalPts == 0 then return nil, false, nil end
 
+    if PD.FOREVER_SPEC_CODEX then
+        local bestIdx, bestPts = 1, 0
+        for i = 1, 3 do
+            if pts[i] > bestPts then
+                bestIdx = i
+                bestPts = pts[i]
+            end
+        end
+        local specName = trees[bestIdx] and PD.NormalizeForeverSpec(class, trees[bestIdx].name) or nil
+        return specName, false, nil
+    end
+
     -- Check hybrid codex first
     local hybrids = PD.HYBRID_SPECS[class]
     if hybrids then
@@ -625,63 +674,49 @@ function PD.ClassifySpec(class, trees)
 end
 
 ----------------------------------------------------------------------
--- Spec icon texture paths (Blizzard talent tree icons for TBC).
--- These are the standard talent tab icons available in TBC client.
+-- Spec icons (v4.3.2).
+-- The old table hard-coded Icons/* paths, most of which are not
+-- referenced anywhere in the client UI source, so they could not be verified
+-- and risked drawing the missing-texture placeholder. The icon now comes from
+-- the client itself: GetSpecializationInfoForClassID(classID, i) returns the
+-- spec's icon fileID. Unknown specs return nil and the spec icon is hidden
+-- (the class icon and spec text still show).
 ----------------------------------------------------------------------
-PD.SPEC_ICONS = {
-    -- Warrior
-    ["Arms"]            = "Interface\\Icons\\Ability_Rogue_Eviscerate",
-    ["Fury"]            = "Interface\\Icons\\Ability_Warrior_InnerRage",
-    -- Paladin
-    ["Holy"]            = "Interface\\Icons\\Spell_Holy_HolyBolt",
-    ["Retribution"]     = "Interface\\Icons\\Spell_Holy_AuraOfLight",
-    -- Hunter
-    ["Beast Mastery"]   = "Interface\\Icons\\Ability_Hunter_BeastTaming",
-    ["Marksmanship"]    = "Interface\\Icons\\Ability_Marksmanship",
-    ["Survival"]        = "Interface\\Icons\\Ability_Hunter_SwiftStrike",
-    -- Rogue
-    ["Assassination"]   = "Interface\\Icons\\Ability_Rogue_Eviscerate",
-    ["Combat"]          = "Interface\\Icons\\Ability_BackStab",
-    ["Subtlety"]        = "Interface\\Icons\\Ability_Stealth",
-    -- Priest
-    ["Discipline"]      = "Interface\\Icons\\Spell_Holy_WordFortitude",
-    ["Shadow"]          = "Interface\\Icons\\Spell_Shadow_ShadowWordPain",
-    -- Shaman
-    ["Elemental"]       = "Interface\\Icons\\Spell_Nature_Lightning",
-    ["Enhancement"]     = "Interface\\Icons\\Spell_Nature_LightningShield",
-    ["Restoration"]     = "Interface\\Icons\\Spell_Nature_MagicImmunity",
-    -- Mage
-    ["Arcane"]          = "Interface\\Icons\\Spell_Holy_MagicalSentry",
-    ["Fire"]            = "Interface\\Icons\\Spell_Fire_FireBolt02",
-    ["Frost"]           = "Interface\\Icons\\Spell_Frost_FrostBolt02",
-    -- Warlock
-    ["Affliction"]      = "Interface\\Icons\\Spell_Shadow_DeathCoil",
-    ["Demonology"]      = "Interface\\Icons\\Spell_Shadow_Metamorphosis",
-    ["Destruction"]     = "Interface\\Icons\\Spell_Shadow_RainOfFire",
-    -- Druid
-    ["Balance"]         = "Interface\\Icons\\Spell_Nature_StarFall",
-    ["Feral"]           = "Interface\\Icons\\Ability_Racial_BearForm",
-    -- Protection shares icon across classes — keyed by "class:spec" below
+PD.CLASS_IDS = {
+    WARRIOR = 1, PALADIN = 2, HUNTER = 3, ROGUE = 4, PRIEST = 5, DEATHKNIGHT = 6,
+    SHAMAN = 7, MAGE = 8, WARLOCK = 9, MONK = 10, DRUID = 11, DEMONHUNTER = 12, EVOKER = 13,
+}
+-- Talent-tree names that differ from the client's spec names.
+PD.SPEC_NAME_ALIASES = {
+    ["Combat"] = "Outlaw", ["Feral Combat"] = "Feral", ["Feral"] = "Feral",
+    ["Beast Mastery"] = "Beast Mastery",
 }
 
--- Protection has duplicate names across Warrior and Paladin.
--- The icon is resolved by PD.GetSpecIcon(class, spec) below.
-PD.SPEC_ICONS_BY_CLASS = {
-    ["WARRIOR:Protection"]  = "Interface\\Icons\\INV_Shield_06",
-    ["PALADIN:Protection"]  = "Interface\\Icons\\Spell_Holy_DevotionAura",
-}
+local specIconCache = {}
 
-----------------------------------------------------------------------
--- Resolve the correct spec icon for a given class + spec combination.
-----------------------------------------------------------------------
 function PD.GetSpecIcon(class, spec)
-    if not spec then return nil end
-    -- Check class-specific overrides first
-    if class then
-        local key = class .. ":" .. spec
-        if PD.SPEC_ICONS_BY_CLASS[key] then return PD.SPEC_ICONS_BY_CLASS[key] end
+    if not class or not spec or spec == "Unknown" then return nil end
+    local key = class .. ":" .. spec
+    local cached = specIconCache[key]
+    if cached ~= nil then return cached or nil end
+    local icon = false
+    local classID = PD.CLASS_IDS[class]
+    local getInfo = rawget(_G, "GetSpecializationInfoForClassID")
+    if classID and type(getInfo) == "function" then
+        local want = string.lower(spec)
+        local alias = PD.SPEC_NAME_ALIASES[spec] and string.lower(PD.SPEC_NAME_ALIASES[spec])
+        for i = 1, 5 do
+            local ok, _, name, _, fileID = pcall(getInfo, classID, i)
+            if not ok or not name then break end
+            local n = string.lower(tostring(name))
+            if (n == want or n == alias) and fileID then
+                icon = fileID
+                break
+            end
+        end
     end
-    return PD.SPEC_ICONS[spec]
+    specIconCache[key] = icon
+    return icon or nil
 end
 
 ----------------------------------------------------------------------
@@ -915,6 +950,22 @@ local COUNTER_MAP = {
 -- Calculate threat score: how dangerous is this enemy to ME?
 -- Returns score (1-10) and a label string.
 ----------------------------------------------------------------------
+-- v4.4.1: "CLASS:Spec" keys are built once per pair (GetThreatScore runs per
+-- visible enemy per refresh)
+local specKeyCache = {}
+local function ClassSpecKey(class, spec)
+    spec = spec or "Unknown"
+    local byClass = specKeyCache[class]
+    local key = byClass and byClass[spec]
+    if key then return key end
+    key = class .. ":" .. spec
+    if type(class) == "string" and type(spec) == "string" then
+        if not byClass then byClass = {}; specKeyCache[class] = byClass end
+        byClass[spec] = key
+    end
+    return key
+end
+
 function PD.GetThreatScore(enemyClass, enemySpec, enemyName, enemyLevel)
     if not enemyClass then return 5, "Unknown" end
 
@@ -933,8 +984,8 @@ function PD.GetThreatScore(enemyClass, enemySpec, enemyName, enemyLevel)
     local mySpec  = PD.playerSpec
     if not myClass then return 5, "Unknown" end
 
-    local myKey    = myClass .. ":" .. (mySpec or "Unknown")
-    local theirKey = enemyClass .. ":" .. (enemySpec or "Unknown")
+    local myKey    = ClassSpecKey(myClass, mySpec)
+    local theirKey = ClassSpecKey(enemyClass, enemySpec)
 
     -- Start from enemy's base PvP power rating
     local base = SPEC_PVP_POWER[theirKey] or 5
@@ -1242,3 +1293,6 @@ function PD.ColorPriority(priority, label)
         return PD.ColorText(label .. " (" .. priority .. ")", 0.4, 0.4, 0.4)  -- Dark gray
     end
 end
+
+-- v4.3.7: load marker (last line; missing in /pd selftest = this file stopped with an error)
+do local pd = _G.PlayerDetector; if pd and pd.MarkFileLoaded then pd.MarkFileLoaded("SpecCodex.lua") end end

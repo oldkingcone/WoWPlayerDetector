@@ -37,19 +37,31 @@ frame:RegisterEvent("WHO_LIST_UPDATE")
 frame:RegisterEvent("PLAYER_TALENT_UPDATE")
 -- Removed deprecated event LEARNED_SPELL_IN_TAB
 
+----------------------------------------------------------------------
+-- Cache the player's own class and spec.
+-- Uses GetTalentTabInfo(i, false) to read OUR OWN talents (not inspect).
+-- Called on login, zone-in, and whenever talents change.
+----------------------------------------------------------------------
 function NS.CachePlayerSpec()
     local _, myClass = UnitClass("player")
     NS.playerClass = myClass
 
+    -- Resolve talent API from globals at call time (may not exist at
+    -- file-load time in Classic Anniversary 1.15.x).
     local GTT = NS.GetTalentTabInfo
     local GNT = NS.GetNumTalentTabs
     if not GTT then
+        if NS.debugMode and NS.DebugMsg then
+            NS.DebugMsg("CachePlayerSpec: GetTalentTabInfo API not available")
+        end
         return
     end
 
+    -- Classic: GetNumTalentTabs() takes NO parameters, always returns 3.
     local numTabs = (GNT and GNT()) or 3
     local trees = {}
     for t = 1, numTabs do
+        -- GetTalentTabInfo(tab, isInspect, isPet) — false = our own talents
         local ok, tabName, _, pts = pcall(GTT, t, false, false)
         if ok and tabName then
             trees[t] = { name = tabName, pts = pts or 0 }
@@ -58,10 +70,25 @@ function NS.CachePlayerSpec()
         end
     end
 
+    -- Use hybrid-aware classification
     local specName, isHybrid, hybridDesc = NS.ClassifySpec(myClass, trees)
     NS.playerSpec = specName
+
+    if NS.debugMode and NS.DebugMsg then
+        local parts = {}
+        for _, t in ipairs(trees) do
+            parts[#parts + 1] = t.name .. "(" .. t.pts .. ")"
+        end
+        NS.DebugMsg("CachePlayerSpec: class=" .. tostring(myClass)
+            .. " spec=" .. tostring(specName)
+            .. (isHybrid and " [HYBRID: " .. (hybridDesc or "") .. "]" or "")
+            .. " trees=" .. table.concat(parts, "/"))
+    end
 end
 
+----------------------------------------------------------------------
+-- Main event dispatcher
+----------------------------------------------------------------------
 frame:SetScript("OnEvent", function(self, event, ...)
     if event == "ADDON_LOADED" then
         local loadedAddon = ...
@@ -69,6 +96,7 @@ frame:SetScript("OnEvent", function(self, event, ...)
         if loadedAddon ~= ADDON_NAME then return end
         print("PlayerDetector starting initialization...")
 
+        -- Initialise saved variables with defaults
         if not PlayerDetectorDB then
             PlayerDetectorDB = {}
         end
@@ -76,6 +104,7 @@ frame:SetScript("OnEvent", function(self, event, ...)
             if PlayerDetectorDB[k] == nil then
                 if type(v) == "table" then
                     PlayerDetectorDB[k] = {}
+                    -- Deep copy default table values if necessary (simple here)
                     for vk, vv in pairs(v) do
                         PlayerDetectorDB[k][vk] = vv
                     end
@@ -86,6 +115,7 @@ frame:SetScript("OnEvent", function(self, event, ...)
         end
         NS.db = PlayerDetectorDB
 
+        -- Automatic purge/clear after a week (7 days)
         local now = time()
         local week = 7 * 24 * 60 * 60
         if NS.db.lastPurge then

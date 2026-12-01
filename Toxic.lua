@@ -42,7 +42,10 @@ function PD.CheckToxic()
     if not PD.db then return end
     PD.db.toxicPlayers = PD.db.toxicPlayers or {}
 
-    local timestamp, event, _, sourceGUID, sourceName, sourceFlags, _, destGUID, destName = CombatLogGetCurrentEventInfo()
+    -- Only reachable from the combat-log handler; CombatLogGetCurrentEventInfo is absent on Forever.
+    local combatLogFunc = rawget(_G, "CombatLogGetCurrentEventInfo")
+    if not combatLogFunc then return end
+    local timestamp, event, _, sourceGUID, sourceName, sourceFlags, _, destGUID, destName = combatLogFunc()
 
     -- Only track PvE combat (non-player targets)
     if not destGUID or destGUID:match("^Player") then
@@ -74,14 +77,14 @@ function PD.CheckToxic()
     if not mobInfo.firstAttacker then
         mobInfo.firstAttacker = sourceGUID
         mobInfo.firstAttackTime = now
-        PD.Debug("First attacker on " .. destName .. ": " .. (sourceName or "unknown"))
+        if PD.debugMode then PD.Debug("First attacker on " .. destName .. ": " .. (sourceName or "unknown")) end
     end
 
     -- Track when WE damage the mob
     if sourceGUID == PD.playerGUID then
         if not mobInfo.ourDamageTime then
             mobInfo.ourDamageTime = now
-            PD.Debug("We engaged " .. destName .. " at " .. now)
+            if PD.debugMode then PD.Debug("We engaged " .. destName .. " at " .. now) end
         end
 
         -- Check tap status by trying to target the mob
@@ -107,7 +110,7 @@ function PD.CheckToxic()
                     firstAttackTime = now,
                     isEnemy = PD.IsFriendlyPlayer and not PD.IsFriendlyPlayer("target") or false
                 }
-                PD.Debug(attackerName .. " attacked " .. destName .. " at " .. now)
+                if PD.debugMode then PD.Debug(attackerName .. " attacked " .. destName .. " at " .. now) end
             end
 
             -- TOXIC DETECTION LOGIC
@@ -124,6 +127,7 @@ function PD.CheckToxic()
                     -- Record toxic behavior
                     local toxicGuid = (PD.NormalizePlayerGUID and PD.NormalizePlayerGUID(sourceGUID)) or sourceGUID or attackerName
                     if not PD.db.toxicPlayers[toxicGuid] then
+                        PD.toxicGen = (PD.toxicGen or 0) + 1
                         PD.db.toxicPlayers[toxicGuid] = {
                             guid = toxicGuid,
                             name = attackerName,
@@ -143,10 +147,14 @@ function PD.CheckToxic()
                         type = "tap_steal_attempt"
                     })
 
-                    PD.Print(PD.ColorText("⚠ TOXIC PLAYER", 1, 0.5, 0) .. " detected: " ..
+                    PD.Print(PD.ColorText("TOXIC PLAYER", 1, 0.5, 0) .. " detected: " ..
                              PD.ColorText(attackerName, 1, 0, 0) ..
                              " tried to steal your mob (" .. destName .. ")!")
-                    PlaySound(SOUNDKIT.ALARM_CLOCK_WARNING_3 or 12867)
+                    if PD.PlayAlertSound then
+                        PD.PlayAlertSound("special", tostring(sourceGUID) .. ":toxic-tap", 20, "Master")
+                    else
+                        PlaySound(SOUNDKIT.ALARM_CLOCK_WARNING_3 or 12867)
+                    end
                 end
             end
 
@@ -208,7 +216,7 @@ function PD.AlertToxicPlayer(name, guid)
     -- Alert message
     local enemyData = (guid and PD.playersByGUID and PD.playersByGUID[guid]) or PD.recentEnemies[name]
     local classColor = PD.GetClassColor(enemyData and enemyData.class or "UNKNOWN")
-    PD.Print("|cffFF0000💀 GRIEFER NEARBY|r: " .. classColor .. name .. "|r |cffFF4444(" .. toxic.count .. " incidents)|r")
+    PD.Print("|cffFF0000GRIEFER NEARBY|r: " .. classColor .. name .. "|r |cffFF4444(" .. toxic.count .. " incidents)|r")
     PD.Print("|cffFFAAAAAvoid this player - known for mob stealing|r")
 
     if PD.ShowTopAlert then
@@ -223,7 +231,9 @@ function PD.AlertToxicPlayer(name, guid)
     end
 
     -- Play dedicated special-alert sound (distinct from generic player-detected sound).
-    if PD.PlayThreatAlertSound then
+    if PD.PlayAlertSound then
+        PD.PlayAlertSound("special", normalizedGuid or name, 25, "Master")
+    elseif PD.PlayThreatAlertSound then
         PD.PlayThreatAlertSound("special", normalizedGuid or name, 25)
     else
         PlaySound((SOUNDKIT and SOUNDKIT.ALARM_CLOCK_WARNING_3) or 12867)
@@ -293,8 +303,10 @@ function PD.AddToxicPlayer(name, reason)
         reason = reason,
     })
 
+    PD.toxicGen = (PD.toxicGen or 0) + 1
     PD.db.toxicPlayers[key] = existing
     if keyGuid then
+        PD.toxicGen = (PD.toxicGen or 0) + 1
         PD.db.toxicPlayers[clean] = nil
     end
 
@@ -315,11 +327,13 @@ function PD.RemoveToxicPlayer(name)
         rec, recKey = PD.GetToxicRecord(clean, nil)
     end
     if recKey and PD.db.toxicPlayers[recKey] then
+        PD.toxicGen = (PD.toxicGen or 0) + 1
         PD.db.toxicPlayers[recKey] = nil
         return true, rec and rec.name or clean
     end
 
     if PD.db.toxicPlayers[clean] then
+        PD.toxicGen = (PD.toxicGen or 0) + 1
         PD.db.toxicPlayers[clean] = nil
         return true, clean
     end
@@ -374,7 +388,10 @@ function PD.SuggestAlternativeZones()
     end
 
     if isHotspot and hotspotRank <= 3 then
-        PD.Print("|cffFFAA00⚠ WARNING|r: " .. currentZone .. " is a griefer hotspot (#" .. hotspotRank .. ")")
+        PD.Print("|cffFFAA00WARNING|r: " .. currentZone .. " is a griefer hotspot (#" .. hotspotRank .. ")")
         PD.Print("|cffFFAAAAConsider farming elsewhere to avoid toxic players|r")
     end
 end
+
+-- v4.3.7: load marker (last line; missing in /pd selftest = this file stopped with an error)
+do local pd = _G.PlayerDetector; if pd and pd.MarkFileLoaded then pd.MarkFileLoaded("Toxic.lua") end end

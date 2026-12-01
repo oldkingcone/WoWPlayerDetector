@@ -1,3 +1,8 @@
+----------------------------------------------------------------------
+-- PlayerDetector  v2.0
+-- SlashCommands.lua — /pd and /playerdetector slash command handling.
+----------------------------------------------------------------------
+
 local _, NS = ...
 
 local str_lower     = NS.str_lower
@@ -234,6 +239,81 @@ local function HandleSlash(msg)
             NS.PrintMsg("  /pd hl on|off|color|alpha|size|flash")
         end
 
+    ----------------------------------------------------------------
+    -- Debug / diagnostic command
+    ----------------------------------------------------------------
+    elseif cmd == "debug" then
+        local sub = args[2]
+        if sub == "on" then
+            NS.debugMode = true
+            NS.PrintMsg("Debug mode " .. NS.ColorText("ENABLED", 0.3, 1, 0.3) .. ". Verbose logging active.")
+        elseif sub == "off" then
+            NS.debugMode = false
+            NS.PrintMsg("Debug mode " .. NS.ColorText("DISABLED", 1, 0.3, 0.3) .. ".")
+        else
+            -- Show diagnostic info
+            NS.PrintMsg(NS.ColorText("--- Highlight Diagnostic ---", 1, 0.8, 0.2))
+            NS.PrintMsg("  debugMode: " .. tostring(NS.debugMode))
+            NS.PrintMsg("  highlighting: ALWAYS ENABLED")
+            NS.PrintMsg("  C_NamePlate (global): " .. tostring(C_NamePlate ~= nil))
+            NS.PrintMsg("  GetNamePlateForUnit: " .. tostring(C_NamePlate and C_NamePlate.GetNamePlateForUnit ~= nil))
+            NS.PrintMsg("  scanPaused: " .. tostring(NS.scanPaused))
+            NS.PrintMsg("  playerClass: " .. tostring(NS.playerClass) .. "  playerSpec: " .. tostring(NS.playerSpec))
+            NS.PrintMsg("  recentEnemies count: " .. tostring(NS.enemyCount or 0))
+            -- Count known friendly specs
+            local fSpecCount = 0
+            if NS.knownFriendlySpecs then
+                for _ in pairs(NS.knownFriendlySpecs) do fSpecCount = fSpecCount + 1 end
+            end
+            NS.PrintMsg("  knownFriendlySpecs: " .. fSpecCount .. " players")
+            -- Inspect API availability (Classic Anniversary 1.15.x)
+            NS.PrintMsg(NS.ColorText("--- Inspect API ---", 1, 0.8, 0.2))
+            NS.PrintMsg("  GetTalentTabInfo: " .. tostring(NS.GetTalentTabInfo ~= nil))
+            NS.PrintMsg("  GetNumTalentTabs: " .. tostring(NS.GetNumTalentTabs ~= nil))
+            NS.PrintMsg("  NotifyInspect: " .. tostring(NotifyInspect ~= nil))
+            NS.PrintMsg("  ClearInspectPlayer: " .. tostring(ClearInspectPlayer ~= nil))
+            NS.PrintMsg("  CanInspect: " .. tostring(CanInspect ~= nil))
+            NS.PrintMsg("  CheckInteractDistance: " .. tostring(CheckInteractDistance ~= nil))
+            if NS.GetNumTalentTabs then
+                local ok, numTabs = pcall(NS.GetNumTalentTabs)
+                NS.PrintMsg("  GetNumTalentTabs() = " .. (ok and tostring(numTabs) or "ERROR"))
+            end
+            if NS.GetTalentTabInfo then
+                for t = 1, 3 do
+                    local ok, name, _, pts = pcall(NS.GetTalentTabInfo, t, false, false)
+                    NS.PrintMsg("  Own tab " .. t .. ": " .. (ok and (tostring(name) .. "(" .. tostring(pts) .. ")") or "ERROR"))
+                end
+            end
+            NS.PrintMsg("  friendlyInspectBusy: " .. tostring(NS.friendlyInspectBusy))
+            NS.PrintMsg("  pendingInspect: " .. tostring(NS.pendingInspect))
+            NS.PrintMsg("  friendlyInspectQueue: " .. #NS.friendlyInspectQueue .. " entries")
+            -- Count visible nameplates and enemy players
+            local totalPlates, enemyPlates, highlightShown = 0, 0, 0
+            for i = 1, 40 do
+                local unit = "nameplate" .. i
+                if UnitExists(unit) then
+                    totalPlates = totalPlates + 1
+                    if UnitIsPlayer(unit) and NS.IsEnemyPlayer(unit) then
+                        enemyPlates = enemyPlates + 1
+                        local api = C_NamePlate
+                        local np = api and api.GetNamePlateForUnit and api.GetNamePlateForUnit(unit)
+                        if np then
+                            local f = NS.highlightFrames[np]
+                            if f and f:IsShown() then highlightShown = highlightShown + 1 end
+                        end
+                    end
+                end
+            end
+            NS.PrintMsg(str_format("  Nameplates visible: %d  Enemy players: %d  Highlights shown: %d",
+                totalPlates, enemyPlates, highlightShown))
+            local frameCount = 0
+            for _ in pairs(NS.highlightFrames) do frameCount = frameCount + 1 end
+            NS.PrintMsg("  Cached highlight frames: " .. frameCount)
+            NS.PrintMsg("  Forcing RefreshAllHighlights...")
+            NS.RefreshAllHighlights()
+            NS.PrintMsg("  Use " .. NS.ColorText("/pd debug on", 1, 1, 0.3) .. " to enable live debug logging.")
+        end
+
     else
         NS.PrintMsg("Commands:")
         NS.PrintMsg("  /pd scan              \226\128\147 Scan nearby & print report")
@@ -270,6 +350,9 @@ local function HandleSlash(msg)
         NS.PrintMsg("  /pd hl flash on|off   \226\128\147 Toggle danger flash")
         NS.PrintMsg("  /pd hl flash color <r g b> \226\128\147 Flash alt color")
         NS.PrintMsg("  /pd hl flash speed <s> \226\128\147 Flash cycle (0.05-2.0s)")
+        NS.PrintMsg("  " .. NS.ColorText("--- Diagnostics ---", 1, 0.8, 0.2))
+        NS.PrintMsg("  /pd debug             \226\128\147 Check highlight pipeline health")
+        NS.PrintMsg("  /pd debug on|off      \226\128\147 Toggle live debug logging")
     end
 end
 

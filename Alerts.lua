@@ -65,6 +65,9 @@ local function GetPvPRecordByGuidOrName(guid, name)
     return nil
 end
 
+----------------------------------------------------------------------
+-- Get best available level: use current level, or fall back to cached from PvP record
+----------------------------------------------------------------------
 local function GetBestLevel(currentLevel, guid, name)
     -- If we have a current level that's not "??", use it
     if currentLevel and currentLevel ~= "??" then
@@ -101,6 +104,9 @@ local function GetBestLevel(currentLevel, guid, name)
     return currentLevel or "??"
 end
 
+----------------------------------------------------------------------
+-- Friendly-player detection (throttled)
+----------------------------------------------------------------------
 local function FlushFriendlyQueue()
     NS.friendlyTimer = nil
     local n = #NS.friendlyQueue
@@ -131,6 +137,9 @@ local function NotifyFriendly(unit)
     end
 end
 
+----------------------------------------------------------------------
+-- Show PvP stats when the player selects an enemy player
+----------------------------------------------------------------------
 function NS.OnTargetEnemy()
     if NS.scanPaused then return end
     if not UnitExists("target") then NS.lastTargetAlertGUID = nil return end
@@ -141,6 +150,7 @@ function NS.OnTargetEnemy()
     if guid == NS.lastTargetAlertGUID then return end
     NS.lastTargetAlertGUID = guid
 
+    -- Per-GUID time throttle — suppress repeated alerts for the same enemy
     local now = time()
     local lastAlert = NS.targetAlertThrottle[guid]
     if lastAlert and (now - lastAlert) < NS.TARGET_ALERT_COOLDOWN then return end
@@ -155,6 +165,7 @@ function NS.OnTargetEnemy()
     local zone = GetZoneText() or "Unknown"
     NS.RecordEnemy(name, level, englishClass, race, zone, guid, "target")
 
+    -- In BGs, trigger idle callout instead
     if NS.inBattleground then
         NS.CalloutBGIdle(name, englishClass, level)
         return
@@ -239,6 +250,7 @@ function NS.OnTargetEnemy()
         end
     end
 
+    -- Use best available level from PvP record if current is ??
     level = GetBestLevel(level, guid, name)
 
     NS.PrintMsg(str_format("Target: %s%s|r (lvl %s %s %s%s)%s%s",
@@ -256,6 +268,7 @@ function NS.OnNameplateAdded(unit)
         local uName = UnitName(unit) or "?"
     end
 
+    -- ALWAYS draw highlight boxes regardless of scan-pause or BG state
     if isEnemy then
         NS.ShowHighlight(unit)
     else
@@ -265,6 +278,7 @@ function NS.OnNameplateAdded(unit)
         end
     end
 
+    -- Alerts / detection logic is gated by scanPaused
     if NS.scanPaused then return end
 
     if not isEnemy then
@@ -301,6 +315,7 @@ function NS.OnNameplateAdded(unit)
 
     NS.CheckEnemyTargetingMe(unit, name, englishClass, level)
 
+    -- Per-GUID time throttle for spotted alerts
     local now = time()
     local lastSpotted = guid and NS.spottedAlertThrottle[guid]
     if guid and (not lastSpotted or (now - lastSpotted) >= NS.SPOTTED_ALERT_COOLDOWN) then
@@ -338,6 +353,7 @@ function NS.OnNameplateAdded(unit)
         local spInfo = NS.recentEnemies[name]
         if spInfo and spInfo.spec then specStr = spInfo.spec .. " " end
 
+        -- Threat score for spotted alert
         local threatStr = ""
         if NS.GetThreatScore then
             local tScore, tLabel = NS.GetThreatScore(englishClass, spInfo and spInfo.spec)
@@ -348,6 +364,7 @@ function NS.OnNameplateAdded(unit)
             end
         end
 
+        -- Use best available level from PvP record if current is ??
         level = GetBestLevel(level, guid, name)
 
         NS.PrintMsg(str_format("Enemy spotted: %s%s|r (lvl %s %s%s)%s%s", cc, name, tostring(level), specStr, englishClass or "", extras, threatStr))

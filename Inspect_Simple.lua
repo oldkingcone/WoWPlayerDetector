@@ -132,6 +132,69 @@ local function GetDominantByOrder(counts, rules, keyName)
     return dominantKey, dominantCount
 end
 
+local function GetItemInfoCompat(item)
+    local getItemInfo = (C_Item and C_Item.GetItemInfo) or _G.GetItemInfo
+    if type(getItemInfo) ~= "function" then return nil end
+    return getItemInfo(item)
+end
+
+local function GetForeverGearFlags(unit, slotId)
+    if not PD.foreverGearTooltip then
+        PD.foreverGearTooltip = CreateFrame("GameTooltip", "PDForeverGearTooltip", UIParent, "GameTooltipTemplate")
+        PD.foreverGearTooltip:SetOwner(UIParent, "ANCHOR_NONE")
+    end
+
+    local tooltip = PD.foreverGearTooltip
+    tooltip:ClearLines()
+    tooltip:SetInventoryItem(unit, slotId)
+
+    local isPvP, isSet = false, false
+    for i = 2, tooltip:NumLines() do
+        local line = _G["PDForeverGearTooltipTextLeft" .. i]
+        local text = line and line:GetText()
+        if text then
+            local lower = text:lower()
+            if lower:find("pvp", 1, true)
+                or lower:find("honor", 1, true)
+                or lower:find("battleground", 1, true)
+                or lower:find("arena", 1, true) then
+                isPvP = true
+            end
+            if lower:find("set:", 1, true)
+                or lower:find("set bonus", 1, true) then
+                isSet = true
+            end
+        end
+    end
+    return isPvP, isSet
+end
+
+local function ReadForeverInspectSpec(unit)
+    local _, class = UnitClass(unit)
+    local getTalentTabInfo = rawget(_G, "GetTalentTabInfo")
+    if not class or type(getTalentTabInfo) ~= "function" or not PD.ClassifySpec then
+        return nil, nil
+    end
+
+    local getNumTalentTabs = rawget(_G, "GetNumTalentTabs")
+    local tabCount = type(getNumTalentTabs) == "function" and getNumTalentTabs() or 3
+    local trees = {}
+    local totalPoints = 0
+    for i = 1, tabCount do
+        local ok, treeName, _, points = pcall(getTalentTabInfo, i, true, false)
+        if not ok or not treeName then
+            return nil, nil
+        end
+        points = points or 0
+        trees[i] = { name = treeName, pts = points }
+        totalPoints = totalPoints + points
+    end
+    if totalPoints == 0 then return nil, nil end
+
+    local spec = PD.ClassifySpec(class, trees)
+    return spec, trees
+end
+
 local function DetectPvPSeason(itemName)
     if not itemName then return nil end
     local lowerName = itemName:lower()
@@ -242,15 +305,6 @@ function PD.TryInspectUnit(unit, isFriendly)
         return false
     end
 
-    -- Check zone requirements for enemies
-    if not isFriendly then
-        local inSanctuary = PD.IsInSanctuaryZone()
-        local inPvP = PD.IsInPvPInstance() or PD.IsInDangerZone()
-        if not inSanctuary and not inPvP then
-            return false
-        end
-    end
-
     -- Global throttle check
     local now = GetTime()
     if now - PD.lastInspectAttempt < INSPECT_THROTTLE then
@@ -262,7 +316,7 @@ function PD.TryInspectUnit(unit, isFriendly)
         -- Check for timeout
         local elapsed = now - PD.currentInspect.startTime
         if elapsed > INSPECT_TIMEOUT then
-            PD.Debug(string.format("[INSPECT] ⏱ TIMEOUT after %.1fs for %s", elapsed, PD.currentInspect.name))
+            PD.Debug(string.format("[INSPECT] TIMEOUT after %.1fs for %s", elapsed, PD.currentInspect.name))
             ApplyInspectFailureBackoff(PD.currentInspect.guid)
             PD.currentInspect = nil
             if ClearInspectPlayer then
@@ -321,16 +375,17 @@ function PD.TryInspectUnit(unit, isFriendly)
         startTime = now
     }
     PD.lastInspectAttempt = now
+    if PD.inspectQueueTicker and PD.inspectQueueTicker.Resume then PD.inspectQueueTicker:Resume() end   -- v4.4.1: timeout watch
 
     PD.Debug("================================================================================")
-    PD.Debug(string.format("[INSPECT] ▶ IMMEDIATE INSPECTION:"))
+    PD.Debug(string.format("[INSPECT] IMMEDIATE INSPECTION:"))
     PD.Debug(string.format("[INSPECT]   Name: %s", name))
     PD.Debug(string.format("[INSPECT]   Unit: %s", unit))
     PD.Debug(string.format("[INSPECT]   GUID: %s", guid))
     PD.Debug(string.format("[INSPECT]   Type: %s", isFriendly and "FRIENDLY" or "ENEMY"))
 
     if type(NotifyInspect) ~= "function" then
-        PD.Debug("[INSPECT] ✗ NotifyInspect unavailable")
+        PD.Debug("[INSPECT] FAIL NotifyInspect unavailable")
         ApplyInspectFailureBackoff(guid)
         PD.currentInspect = nil
         return false
@@ -338,13 +393,13 @@ function PD.TryInspectUnit(unit, isFriendly)
 
     local success, err = pcall(NotifyInspect, unit)
     if not success then
-        PD.Debug(string.format("[INSPECT] ✗ NotifyInspect() ERROR: %s", tostring(err)))
+        PD.Debug(string.format("[INSPECT] FAIL NotifyInspect() ERROR: %s", tostring(err)))
         ApplyInspectFailureBackoff(guid)
         PD.currentInspect = nil
         return false
     end
 
-    PD.Debug(string.format("[INSPECT] ✓ NotifyInspect() called - waiting for INSPECT_READY (timeout: %.1fs)...", INSPECT_TIMEOUT))
+    if PD.debugMode then PD.Debug(string.format("[INSPECT] OK NotifyInspect() called - waiting for INSPECT_READY (timeout: %.1fs)...", INSPECT_TIMEOUT)) end
     return true
 end
 
@@ -359,6 +414,9 @@ end
 ----------------------------------------------------------------------
 -- Process inspection - just checks for timeout (called by ticker)
 ----------------------------------------------------------------------
+-- v4.4.1: the inspect-queue driver job sleeps while nothing is in flight
+function PD.InspectQueueIdle() return PD.currentInspect == nil end
+
 function PD.ProcessInspectQueue()
     EnsureInspectState()
 
@@ -376,7 +434,7 @@ function PD.ProcessInspectQueue()
 
         local elapsed = GetTime() - PD.currentInspect.startTime
         if elapsed > INSPECT_TIMEOUT then
-            PD.Debug(string.format("[INSPECT] ⏱ TIMEOUT - clearing stuck inspection for %s", PD.currentInspect.name))
+            PD.Debug(string.format("[INSPECT] TIMEOUT - clearing stuck inspection for %s", PD.currentInspect.name))
             ApplyInspectFailureBackoff(PD.currentInspect.guid)
             PD.currentInspect = nil
             if ClearInspectPlayer then
@@ -395,7 +453,7 @@ function PD.OnInspectReady(guid)
     local startTime = debugprofilestop()
 
     PD.Debug("================================================================================")
-    PD.Debug(string.format("[INSPECT_READY] ✓ EVENT FIRED!"))
+    PD.Debug(string.format("[INSPECT_READY] OK EVENT FIRED!"))
     PD.Debug(string.format("[INSPECT_READY]   GUID: %s", tostring(guid)))
 
     if not guid and PD.currentInspect and PD.currentInspect.guid then
@@ -403,12 +461,12 @@ function PD.OnInspectReady(guid)
     end
 
     if not PD.currentInspect then
-        PD.Debug("[INSPECT_READY] ✗ No current inspection in progress")
+        PD.Debug("[INSPECT_READY] FAIL No current inspection in progress")
         return
     end
 
     if PD.currentInspect.guid ~= guid then
-        PD.Debug(string.format("[INSPECT_READY] ✗ GUID mismatch (expected %s, got %s)",
+        PD.Debug(string.format("[INSPECT_READY] FAIL GUID mismatch (expected %s, got %s)",
             tostring(PD.currentInspect.guid), tostring(guid)))
         return
     end
@@ -418,18 +476,18 @@ function PD.OnInspectReady(guid)
     local isFriendly = PD.currentInspect.isFriendly
     local elapsed = GetTime() - PD.currentInspect.startTime
 
-    PD.Debug(string.format("[INSPECT_READY] ✓ MATCHED: %s (%.3fs elapsed)", name, elapsed))
+    PD.Debug(string.format("[INSPECT_READY] OK MATCHED: %s (%.3fs elapsed)", name, elapsed))
 
     -- Find inspect unit
     local inspectUnit = nil
-    if UnitExists(unit) and UnitGUID(unit) == guid then
+    if UnitExists(unit) and PD.SafeUnitGUID(unit) == guid then
         inspectUnit = unit
-    elseif UnitExists("target") and UnitGUID("target") == guid then
+    elseif UnitExists("target") and PD.SafeUnitGUID("target") == guid then
         inspectUnit = "target"
     else
         for i = 1, 40 do
             local np = "nameplate" .. i
-            if UnitExists(np) and UnitGUID(np) == guid then
+            if UnitExists(np) and PD.SafeUnitGUID(np) == guid then
                 inspectUnit = np
                 break
             end
@@ -437,7 +495,7 @@ function PD.OnInspectReady(guid)
     end
 
     if not inspectUnit then
-        PD.Debug("[INSPECT_READY] ✗ Cannot find unit for GUID")
+        PD.Debug("[INSPECT_READY] FAIL Cannot find unit for GUID")
         PD.currentInspect = nil
         if ClearInspectPlayer then pcall(ClearInspectPlayer) end
         return
@@ -448,11 +506,12 @@ function PD.OnInspectReady(guid)
     -- Scan gear - TRY ALL METHODS to get item levels
     local gearScore = 0
     local itemCount = 0
+    local ilvlItemCount = 0
     local gearList = {}
     local qualityCounts = {[0]=0, [1]=0, [2]=0, [3]=0, [4]=0, [5]=0}
     local slotsWithItems = 0
 
-    PD.Debug(string.format("[INSPECT_READY]   Scanning %d gear slots...", #GEAR_SLOTS))
+    if PD.debugMode then PD.Debug(string.format("[INSPECT_READY]   Scanning %d gear slots...", #GEAR_SLOTS)) end
 
     for _, slotId in ipairs(GEAR_SLOTS) do
         local itemLink = GetInventoryItemLink(inspectUnit, slotId)
@@ -463,36 +522,26 @@ function PD.OnInspectReady(guid)
             local itemLevel = nil
 
             -- METHOD 1: GetDetailedItemLevelInfo (TBC/Wrath)
-            if GetDetailedItemLevelInfo and itemLink then
-                local ok, result = pcall(GetDetailedItemLevelInfo, itemLink)
+            -- Forever only has the C_Item version (global GetDetailedItemLevelInfo is absent).
+            local getDetailedItemLevel = (C_Item and C_Item.GetDetailedItemLevelInfo) or rawget(_G, "GetDetailedItemLevelInfo")
+            if getDetailedItemLevel and itemLink then
+                local ok, result = pcall(getDetailedItemLevel, itemLink)
                 if ok and result and result > 0 then
                     itemLevel = result
                     PD.Debug(string.format("[INSPECT_READY]     Slot %d: iLvl %d via GetDetailedItemLevelInfo", slotId, itemLevel))
                 end
             end
 
-            -- METHOD 2: GetItemInfo (fallback)
+            -- METHOD 2: Item metadata (fallback)
             if (not itemLevel or itemLevel == 0) and itemID then
-                local ok, itemName, _, _, _, _, _, _, _, _, _, _, _, _, _, _, ilvl = pcall(GetItemInfo, itemID)
-                if ok and ilvl and ilvl > 0 then
+                local _, _, _, ilvl = GetItemInfoCompat(itemID)
+                if ilvl and ilvl > 0 then
                     itemLevel = ilvl
                     PD.Debug(string.format("[INSPECT_READY]     Slot %d: iLvl %d via GetItemInfo", slotId, itemLevel))
                 end
             end
 
-            -- METHOD 3: Parse from item link string (format: item:id:enchant:gem1:gem2:gem3:gem4:suffix:unique:level:specializationID:upgradeId:modID:numBonusIds)
-            if (not itemLevel or itemLevel == 0) and itemLink then
-                local linkComponents = {strsplit(":", itemLink)}
-                if linkComponents[10] then
-                    local levelFromLink = tonumber(linkComponents[10])
-                    if levelFromLink and levelFromLink > 0 then
-                        itemLevel = levelFromLink
-                        PD.Debug(string.format("[INSPECT_READY]     Slot %d: iLvl %d via item link parsing", slotId, itemLevel))
-                    end
-                end
-            end
-
-            -- METHOD 4: GetInventoryItemID + tooltip scanning (last resort)
+            -- METHOD 3: Tooltip scan (last resort)
             if (not itemLevel or itemLevel == 0) then
                 local invItemID = GetInventoryItemID(inspectUnit, slotId)
                 if invItemID and invItemID > 0 then
@@ -522,29 +571,31 @@ function PD.OnInspectReady(guid)
                 end
             end
 
-            -- METHOD 5: Estimate based on quality and level (absolute last resort)
-            if not itemLevel or itemLevel == 0 then
-                local unitLevel = UnitLevel(inspectUnit) or 70
-                if unitLevel == 70 then
-                    itemLevel = itemQuality == 4 and 115 or itemQuality == 3 and 105 or itemQuality == 2 and 95 or 85
-                else
-                    itemLevel = math.max(unitLevel - 5, 1)
-                end
-                PD.Debug(string.format("[INSPECT_READY]     Slot %d: iLvl %d via ESTIMATION (fallback)", slotId, itemLevel))
-            end
-
-            if itemLevel > 0 then
+            itemCount = itemCount + 1
+            local itemName = GetItemInfoCompat(itemID or itemLink)
+            local isPvP, isSet = GetForeverGearFlags(inspectUnit, slotId)
+            if itemLevel and itemLevel > 0 then
                 gearScore = gearScore + itemLevel
-                itemCount = itemCount + 1
-                if itemQuality then
-                    qualityCounts[itemQuality] = (qualityCounts[itemQuality] or 0) + 1
-                end
-                table.insert(gearList, {slot = slotId, link = itemLink, ilvl = itemLevel, rarity = itemQuality})
+                ilvlItemCount = ilvlItemCount + 1
             end
+            if itemQuality then
+                qualityCounts[itemQuality] = (qualityCounts[itemQuality] or 0) + 1
+            end
+            table.insert(gearList, {
+                slot = slotId,
+                link = itemLink,
+                id = itemID,
+                name = itemName,
+                ilvl = itemLevel,
+                rarity = itemQuality,
+                isPvP = isPvP,
+                isSet = isSet,
+            })
         end
     end
 
-    local avgIlvl = itemCount > 0 and math.floor(gearScore / itemCount) or 0
+    local avgIlvl = ilvlItemCount > 0 and math.floor(gearScore / ilvlItemCount) or 0
+    local inspectedSpec, talentTrees = ReadForeverInspectSpec(inspectUnit)
 
     PD.Debug("--------------------------------------------------------------------------------")
     PD.Debug(string.format("[INSPECT_READY] GEAR SCAN RESULTS:"))
@@ -553,28 +604,20 @@ function PD.OnInspectReady(guid)
     PD.Debug(string.format("[INSPECT_READY]   Total score: %d", gearScore))
     PD.Debug(string.format("[INSPECT_READY]   Average iLvl: %d", avgIlvl))
 
-    -- Detect PvP gear with season tracking
+    -- Forever exposes PvP provenance through item tooltip metadata rather
+    -- than the historical arena-season naming convention.
     local pvpGearCount = 0
-    local pvpSeasons = {}  -- Track which seasons detected
+    local pvpSeasons = {}
 
     for _, gearItem in ipairs(gearList) do
-        local itemID = tonumber(gearItem.link and gearItem.link:match("item:(%d+)"))
-        if itemID then
-            local itemName = GetItemInfo(itemID)
-            if itemName then
-                PD.Debug(string.format("[PVP_CHECK] Checking item: %s", itemName))
-                local season = DetectPvPSeason(itemName)
-                if season then
-                    pvpGearCount = pvpGearCount + 1
-                    pvpSeasons[season] = (pvpSeasons[season] or 0) + 1
-                    PD.Debug(string.format("[PVP_MATCH] Found %s gear: %s", season, itemName))
-                end
-            end
+        if gearItem.isPvP then
+            pvpGearCount = pvpGearCount + 1
+            pvpSeasons.Forever = (pvpSeasons.Forever or 0) + 1
+            PD.Debug(string.format("[PVP_MATCH] Found Forever PvP gear: %s", gearItem.name or "Unknown"))
         end
     end
 
-    -- Find dominant PvP season with deterministic tie-breaking.
-    local dominantSeason, maxSeasonCount = GetDominantByOrder(pvpSeasons, PVP_SEASON_RULES, "season")
+    local dominantSeason = pvpGearCount > 0 and "Forever PvP" or nil
 
     local pvpGearPercentage = itemCount > 0 and math.floor((pvpGearCount / itemCount) * 100) or 0
 
@@ -588,32 +631,24 @@ function PD.OnInspectReady(guid)
         end
     end
 
-    -- Detect tier gear with tier tracking
+    -- Set membership comes from the item tooltip so new Forever sets do not
+    -- need to be maintained as an item-name list.
     local tierGearCount = 0
-    local detectedTiers = {}  -- Track which tiers detected (T4, T5, T6, etc)
+    local detectedTiers = {}
 
     for _, gearItem in ipairs(gearList) do
-        local itemID = tonumber(gearItem.link and gearItem.link:match("item:(%d+)"))
-        if itemID then
-            local itemName = GetItemInfo(itemID)
-            if itemName then
-                local tierName = DetectTierName(itemName)
-                if tierName then
-                    tierGearCount = tierGearCount + 1
-                    detectedTiers[tierName] = (detectedTiers[tierName] or 0) + 1
-                end
-            end
+        if gearItem.isSet then
+            tierGearCount = tierGearCount + 1
+            detectedTiers["Forever Set"] = (detectedTiers["Forever Set"] or 0) + 1
         end
     end
 
-    -- Find dominant tier with deterministic tie-breaking.
-    local dominantTier, maxTierCount = GetDominantByOrder(detectedTiers, TIER_RULES, "tier")
+    local dominantTier = tierGearCount > 0 and "Forever Set" or nil
 
     local tierGearPercentage = itemCount > 0 and math.floor((tierGearCount / itemCount) * 100) or 0
     local hasTierSet = tierGearCount >= 2
 
-    -- SIMPLIFIED GEAR TYPE CLASSIFICATION
-    -- Only three categories: Mix, Tier (T4/T5/T6), or PvP (Honor/S1/S2/S3...)
+    -- Simplified Forever loadout classification.
     local gearType = "Mix"
 
     PD.Debug(string.format("[GEAR_CLASSIFY] Total items: %d", itemCount))
@@ -623,7 +658,7 @@ function PD.OnInspectReady(guid)
 
     -- Determine primary gear type based on percentage (lowered from 30% to 20%)
     if hasTierSet and tierGearPercentage >= 20 then
-        -- Primarily tier gear
+        -- Primarily set gear
         gearType = dominantTier or "Tier"
         PD.Debug(string.format("[GEAR_CLASSIFY] Classified as TIER: %s (tierGearPercentage: %d >= 20)", gearType, tierGearPercentage))
     elseif pvpGearCount >= 2 and pvpGearPercentage >= 20 then
@@ -654,36 +689,43 @@ function PD.OnInspectReady(guid)
         sampleGear = gearList,
         inspectedAt = time(),
         zone = PD.currentZone,
-        -- Simplified gear type (Mix / T4-T10 / Honor/S1-S8)
+        -- Simplified Forever gear type (Mix / Forever Set / Forever PvP)
         gearType = gearType,
         -- Secondary loadout metric
         gearBias = gearBias,
         -- PvP info
         pvpGearCount = pvpGearCount,
         pvpGearPercentage = pvpGearPercentage,
-        dominantSeason = dominantSeason,  -- "Honor", "S1", "S2", etc
-        pvpSeasons = pvpSeasons,  -- Full season breakdown
-        -- Tier info
+        dominantSeason = dominantSeason,
+        pvpSeasons = pvpSeasons,
+        -- Set info
         tierGearCount = tierGearCount,
         tierGearPercentage = tierGearPercentage,
         hasTierSet = hasTierSet,
-        dominantTier = dominantTier,  -- "T4", "T5", "T6", etc
-        detectedTiers = detectedTiers,  -- Full tier breakdown
+        dominantTier = dominantTier,
+        detectedTiers = detectedTiers,
         -- Quality breakdown
         qualityCounts = qualityCounts,
         slotsScanned = #GEAR_SLOTS,
-        slotsWithItems = slotsWithItems
+        slotsWithItems = slotsWithItems,
+        talentTrees = talentTrees,
+        spec = inspectedSpec,
+        specSource = inspectedSpec and "inspect" or nil,
     }
 
-    PD.Debug(string.format("[INSPECT_READY] ✓ Gear data stored for GUID: %s", guid))
+    PD.Debug(string.format("[INSPECT_READY] OK Gear data stored for GUID: %s", guid))
 
     -- Update player tables
-    local playerData = isFriendly and PD.friendlyPlayers[name] or PD.recentEnemies[name]
+    local playerData = PD.GetPlayerData(guid) or PD.GetPlayerData(name)
     if playerData then
         playerData.avgIlvl = avgIlvl
         playerData.gearScore = gearScore
         playerData.gearType = gearType
         playerData.gearBias = gearBias
+        if inspectedSpec then
+            playerData.spec = inspectedSpec
+            playerData.specDetectedAt = time()
+        end
     end
 
     if PD.playersByGUID[guid] then
@@ -691,25 +733,33 @@ function PD.OnInspectReady(guid)
         PD.playersByGUID[guid].gearScore = gearScore
         PD.playersByGUID[guid].gearType = gearType
         PD.playersByGUID[guid].gearBias = gearBias
+        if inspectedSpec then
+            PD.playersByGUID[guid].spec = inspectedSpec
+            PD.playersByGUID[guid].specDetectedAt = time()
+        end
+    end
+    if inspectedSpec then
+        local _, inspectedClass = UnitClass(inspectUnit)
+        PD.detectedSpecs[guid] = { class = inspectedClass, spec = inspectedSpec, time = time() }
     end
 
     -- Force immediate highlight refresh
     local foundUnit = nil
     for i = 1, 40 do
         local np = "nameplate" .. i
-        if UnitExists(np) and UnitGUID(np) == guid then
+        if UnitExists(np) and PD.SafeUnitGUID(np) == guid then
             foundUnit = np
             break
         end
     end
 
     if foundUnit and PD.ShowHighlight then
-        PD.Debug(string.format("[INSPECT_READY]   Refreshing highlight for %s...", name))
+        if PD.debugMode then PD.Debug(string.format("[INSPECT_READY]   Refreshing highlight for %s...", name)) end
         local success, err = pcall(PD.ShowHighlight, foundUnit)
         if success then
-            PD.Debug(string.format("[INSPECT_READY] ✓ Highlight refreshed"))
+            PD.Debug(string.format("[INSPECT_READY] OK Highlight refreshed"))
         else
-            PD.Debug(string.format("[INSPECT_READY] ✗ Highlight refresh error: %s", tostring(err)))
+            PD.Debug(string.format("[INSPECT_READY] FAIL Highlight refresh error: %s", tostring(err)))
         end
     end
 
@@ -723,7 +773,7 @@ function PD.OnInspectReady(guid)
     PD.perfStats.inspectionTime = PD.perfStats.inspectionTime + inspectTime
 
     PD.Debug("================================================================================")
-    PD.Debug(string.format("[INSPECT_READY] ✓ INSPECTION COMPLETE: %s (iLvl %d, %s) [%.2fms]", name, avgIlvl, gearType, inspectTime * 1000))
+    PD.Debug(string.format("[INSPECT_READY] OK INSPECTION COMPLETE: %s (iLvl %d, %s) [%.2fms]", name, avgIlvl, gearType, inspectTime * 1000))
     PD.Debug("================================================================================")
 
     -- Clear current inspection
@@ -760,3 +810,6 @@ function PD.GetGearData(name, guid)
 
     return nil
 end
+
+-- v4.3.7: load marker (last line; missing in /pd selftest = this file stopped with an error)
+do local pd = _G.PlayerDetector; if pd and pd.MarkFileLoaded then pd.MarkFileLoaded("Inspect_Simple.lua") end end
