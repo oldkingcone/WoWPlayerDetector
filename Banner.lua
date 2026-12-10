@@ -235,16 +235,19 @@ end
 -- opts: key, cooldown, tag, text, icon, color {r,g,b}, duration
 function PD.ShowBanner(opts)
     if type(opts) ~= "table" then return false end
+    local quiet = PD.QuietBanner and PD.QuietBanner(opts)   -- v4.6.0: quiet zones
+    if quiet == "drop" then return false end
     local now = time()
     if opts.key then
         local last = B.throttle[opts.key]
         if last and (now - last) < (opts.cooldown or 20) then return false end
         B.throttle[opts.key] = now
     end
-    if opts.sound and PD.PlayAlert then PD.PlayAlert(opts.sound) end   -- v4.5.0: the alert's sound
+    if opts.sound and PD.PlayAlert and quiet ~= "soft" then PD.PlayAlert(opts.sound) end   -- v4.5.0: the alert's sound
     if #B.queue >= QUEUE_MAX then table.remove(B.queue, 1) end   -- drop the oldest waiting alert
     B.queue[#B.queue + 1] = {
-        tag = opts.tag, text = opts.text, icon = opts.icon, color = opts.color, duration = opts.duration or 4,
+        tag = opts.tag, text = opts.text, icon = opts.icon, color = opts.color,
+        duration = (quiet == "soft") and math.min(2, opts.duration or 4) or (opts.duration or 4),
     }
     Pump()
     StartTicking()

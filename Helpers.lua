@@ -262,6 +262,7 @@ end
 ----------------------------------------------------------------------
 -- Tracks and retrieves PvP kill/death stats for enemy players
 local PD = _G.PlayerDetector
+local UnitName = PD.UnitName   -- v4.5.10: name + surname folded into "First Last" (Forever); same return shape
 local function IsUsablePlayerIdentity(value)
     return not (issecretvalue and issecretvalue(value)) and value ~= nil
 end
@@ -273,6 +274,8 @@ function NS.GetPvPRecordKey(guid, name)
 
     if not IsUsablePlayerIdentity(name) then return nil end
     local normalizedName = tostring(name):gsub("^%s+", ""):gsub("%s+$", "")
+    -- v4.5.10: the key is the full "First Last" (no quotes, no realm suffix)
+    if PD and PD.SplitName then normalizedName = PD.SplitName(normalizedName) or normalizedName end
     if normalizedName == "" then return nil end
     return "NAME:" .. string.upper(normalizedName)
 end
@@ -296,7 +299,7 @@ local function NameVariants(name)
     local v = type(name) == "string" and variantCache[name]
     if v then return v[1], v[2], v[3], v[4], v[5], v[6] end
     local nameKey = NS.GetPvPRecordKey(nil, name)
-    local shortName = string.match(name, "^[^-]+") or name
+    local shortName = (PD and PD.SplitName and PD.SplitName(name)) or string.match(name, "^[^-]+") or name
     local upperName = string.upper(name)
     local upperShort = string.upper(shortName)
     local lowerName = string.lower(name)
@@ -345,6 +348,16 @@ local function GetPvPRecordByGuidOrName(guid, name)
     if lowerShort and pvp[lowerShort] then
         return pvp[lowerShort], lowerShort
     end
+    -- v4.5.10: a record saved by 4.5.9 and older under the first name only still answers to "First Last"
+    -- (the caller re-keys it to the GUID, so it is adopted once and history is kept)
+    if shortName and string.find(shortName, " ", 1, true) then
+        local first = string.match(shortName, "^(%S+)")
+        if first then
+            local lk = "NAME:" .. string.upper(first)
+            if pvp[lk] then return pvp[lk], lk end
+            if pvp[first] then return pvp[first], first end
+        end
+    end
 
     return nil, norm or (IsUsablePlayerIdentity(guid) and guid or nil)
 end
@@ -361,7 +374,7 @@ function NS.PrintPvPStats(name, guid, context)
     if not name then return end
     local rec = GetPvPRecordByGuidOrName(guid, name)
     local kills = rec and (rec.weKilled or 0) or 0
-    local deaths = rec and (rec.killedUs or 0) or 0
+    local deaths = rec and ((PD.CountedKilledUs and PD.CountedKilledUs(rec)) or (rec.killedUs or 0)) or 0
 
     local status = "even"
     local statusColor = NS.ColorText("(even)", 1, 1, 0.4)
@@ -376,10 +389,11 @@ function NS.PrintPvPStats(name, guid, context)
     local ctx = context and (" [" .. context .. "]") or ""
     NS.PrintMsg(str_format("PvP Stats%s vs %s: %dk/%dd %s", ctx, name, kills, deaths, statusColor))
 
-    if rec and rec.killedUs and rec.killedUs >= 3 then
-        NS.PrintMsg(NS.ColorText("CAMP ALERT: this player has killed you " .. rec.killedUs .. "x", 1, 0.2, 0.2))
-    elseif rec and rec.killedUs and rec.killedUs >= 2 then
-        NS.PrintMsg(NS.ColorText("GANK ALERT: this player has killed you " .. rec.killedUs .. "x", 1, 0.45, 0.2))
+    local ku = rec and ((PD.CountedKilledUs and PD.CountedKilledUs(rec)) or rec.killedUs) or 0
+    if rec and ku >= 3 then
+        NS.PrintMsg(NS.ColorText("CAMP ALERT: this player has killed you " .. ku .. "x", 1, 0.2, 0.2))
+    elseif rec and ku >= 2 then
+        NS.PrintMsg(NS.ColorText("GANK ALERT: this player has killed you " .. ku .. "x", 1, 0.45, 0.2))
     end
 end
 
@@ -460,7 +474,7 @@ function NS.RecordPvPKill(enemyName, enemyClass, enemyLevel, guid)
             y = y,
             time = now,
             streak = PD.killStreak or 1,
-            deaths = rec.killedUs or 0
+            deaths = (PD.CountedKilledUs and PD.CountedKilledUs(rec)) or (rec.killedUs or 0)
         }
         PD.db.pvpKillLog = PD.db.pvpKillLog or {}
         table.insert(PD.db.pvpKillLog, 1, killLogEntry)
@@ -485,7 +499,7 @@ function NS.GetPvPStatsString(guid)
     if not IsUsablePlayerIdentity(guid) and not IsUsablePlayerIdentity(targetName) then return nil end
     local rec = GetPvPRecordByGuidOrName(guid, targetName)
     if rec then
-        return "PvP: " .. (rec.weKilled or 0) .. " kills / " .. (rec.killedUs or 0) .. " deaths"
+        return "PvP: " .. (rec.weKilled or 0) .. " kills / " .. ((PD.CountedKilledUs and PD.CountedKilledUs(rec)) or (rec.killedUs or 0)) .. " deaths"
     end
     return nil
 end

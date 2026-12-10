@@ -4,6 +4,7 @@
 ----------------------------------------------------------------------
 
 local PD = _G.PlayerDetector
+local UnitName = PD.UnitName   -- v4.5.10: name + surname folded into "First Last" (Forever); same return shape
 if not PD then error("PlayerDetector core not loaded before Detection.lua!") end
 
 local STEALTH_CAPABLE_CLASSES = {
@@ -372,10 +373,11 @@ local function ScanPlate(i)
                 end
 
                 PD.RecordEnemy(name, guid, class, level, race, scanRealm)
+                if PD.NoteKillerCandidate then PD.NoteKillerCandidate(unit, guid, name) end
 
                 -- Top-screen alert for known gankers (players with repeated kills on us).
                 local rec = PD.GetPvPRecordByGuidOrName and PD.GetPvPRecordByGuidOrName(guid, name)
-                if rec and (tonumber(rec.killedUs) or 0) >= 2 and PD.ShowTopAlert then
+                if rec and ((PD.CountedKilledUs and PD.CountedKilledUs(rec)) or (tonumber(rec.killedUs) or 0)) >= 2 and PD.ShowTopAlert then
                     PD.ShowTopAlert(
                         "ganker:" .. tostring(guid),
                         "KNOWN GANKER NEARBY",
@@ -387,7 +389,7 @@ local function ScanPlate(i)
                 end
                 if rec and (tonumber(rec.killedUs) or 0) >= 2 and PD.PlayAlertSound then
                     PD.PlayAlertSound("gank", guid, 25, "Master")
-                elseif rec and (tonumber(rec.killedUs) or 0) >= 2 and PD.PlayThreatAlertSound then
+                elseif rec and ((PD.CountedKilledUs and PD.CountedKilledUs(rec)) or (tonumber(rec.killedUs) or 0)) >= 2 and PD.PlayThreatAlertSound then
                     PD.PlayThreatAlertSound("ganker", guid, 25)
                 end
 
@@ -515,6 +517,7 @@ local function ScanTargetEnemy()
         if issecretvalue and issecretvalue(class) then class = nil end
         if issecretvalue and issecretvalue(race) then race = nil end
         PD.RecordEnemy(name, guid, class, level, race)
+        if PD.NoteKillerCandidate then PD.NoteKillerCandidate("target", guid, name) end
     end
 end
 
@@ -546,7 +549,12 @@ function PD.ScanForEnemies()
     -- Scan nameplates
     -- v4.4.0: each plate is scanned under pcall: one secret/odd unit used to
     -- throw and abort the whole scan (and the batch box pass after it).
-    for i = 1, 40 do
+    -- v4.7.0: only the plates that exist (PD.plates, kept by NAME_PLATE_UNIT_ADDED / _REMOVED)
+    local PS = PD.plates
+    local nScan = PS and PS.n or 40
+    PD.scanPlatesWalked = (PD.scanPlatesWalked or 0) + nScan
+    for k = 1, nScan do
+      local i = PS and PS.num[k] or k
       local okScan, errScan = pcall(ScanPlate, i)
       if not okScan then
           PD.scanErrors = (PD.scanErrors or 0) + 1
@@ -576,6 +584,9 @@ function PD.ScanForEnemies()
     for k = 1, SS.inN do
         PD.QueueInspect(SS.inName[k], SS.inUnit[k], SS.inFriendly[k])
     end
+
+    -- v4.7.0: stealth radar aura scan of the visible enemy units
+    if PD.StealthRadarScan then pcall(PD.StealthRadarScan) end
 
     -- Track stealth-detecting NPC patrols in Alliance capitals.
     if PD.ScanForStealthDetectorMobs then
@@ -682,6 +693,7 @@ function PD.AlertTargeting(unit, name, class, level, race, zoneThreat)
     else
         PlaySound((SOUNDKIT and SOUNDKIT.ALARM_CLOCK_WARNING_1) or 12889)
     end
+    return true   -- v4.5.8: the target watch counts real (un-throttled) alerts
 end
 
 ----------------------------------------------------------------------
@@ -704,6 +716,7 @@ function PD.CheckTarget()
     if issecretvalue and issecretvalue(race) then race = nil end
 
     PD.RecordEnemy(name, guid, class, level, race)
+    if PD.NoteKillerCandidate then PD.NoteKillerCandidate("target", guid, name) end
 
     local classColor = PD.GetClassColor(class or "UNKNOWN")
     local info = classColor .. name .. "|r"

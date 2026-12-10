@@ -85,11 +85,15 @@ local Sanitize = PD.CensusSanitize
 
 -- "Name-Realm": name = letters (incl. UTF-8), 2..24 bytes; realm = letters,
 -- digits, apostrophes or UTF-8, 2..40 bytes (normalized realm names have no spaces).
-function PD.CensusValidNameRealm(s)
+function PD.CensusValidNameRealm(s, allowSurname)
     if not UsableString(s) or #s > 64 then return false end
     local name, realm = s:match("^([^%-]+)%-([^%-]+)$")
     if not name then return false end
-    if #name < 2 or #name > 24 or not name:match("^[%a\128-\255]+$") then return false end
+    -- v4.5.10: shared-KOS names may be two words ("First Last"): one inner space is part of the name.
+    -- Chat senders keep the strict form (allowSurname = nil).
+    local maxLen = allowSurname and 40 or 24
+    local pattern = allowSurname and "^[%a\128-\255]+ ?[%a\128-\255]*$" or "^[%a\128-\255]+$"
+    if #name < 2 or #name > maxLen or not name:match(pattern) then return false end
     if #realm < 2 or #realm > 40 or not realm:match("^[%w'\128-\255]+$") then return false end
     return true
 end
@@ -102,13 +106,15 @@ end
 
 function PD.CensusFullName(name, realm)
     if not UsableString(name) then return nil end
+    name = PD.CleanName and PD.CleanName(name) or name   -- v4.5.10: quotes dropped
+    if not UsableString(name) then return nil end
     if name:find("-", 1, true) then return name end
     realm = UsableString(realm) and realm:gsub("[%s%-]", "") or PD.CensusMyRealm()
     return realm and (name .. "-" .. realm) or nil
 end
 
 function PD.CensusMyKey()
-    local n = UnitName("player")
+    local n = _G.UnitName("player")   -- unchanged on purpose: census identities are the client's Name-Realm sender strings
     return PD.CensusFullName(n)
 end
 
@@ -154,7 +160,7 @@ function PD.CensusBuildStats()
         if type(rec) == "table" then
             local k = tonumber(rec.weKilled) or 0
             kills = kills + k
-            deaths = deaths + (tonumber(rec.killedUs) or 0)
+            deaths = deaths + ((PD.CountedKilledUs and PD.CountedKilledUs(rec)) or (tonumber(rec.killedUs) or 0))
             revenges = revenges + (tonumber(rec.revenges) or 0)
             local lvl = tonumber(rec.knownLevel)
             if k > 0 and lvl and lvl > 0 then lvlSum, lvlN = lvlSum + lvl * k, lvlN + k end
@@ -170,9 +176,13 @@ function PD.CensusBuildStats()
             if type(e.zone) == "string" then killZones[e.zone] = (killZones[e.zone] or 0) + 1 end
         end
     end
-    for _, e in ipairs(db.gankEncounters or {}) do
-        local n = tonumber(e.deathCount) or 1
-        if type(e.zone) == "string" then deathZones[e.zone] = (deathZones[e.zone] or 0) + n end
+    if PD.HistoryDeathZones and db == PD.db then
+        PD.HistoryDeathZones(deathZones)   -- v4.7.0: packed months too
+    else
+        for _, e in ipairs(db.gankEncounters or {}) do
+            local n = tonumber(e.deathCount) or 1
+            if type(e.zone) == "string" then deathZones[e.zone] = (deathZones[e.zone] or 0) + n end
+        end
     end
     if not next(deathZones) then
         for _, e in ipairs(db.deathLog or {}) do
@@ -686,7 +696,7 @@ PD.RegisterCommand("census", function(args, msg)
         PD.Print("Census sharing " .. (sub == "on" and "ON" or "OFF") .. " (you still see other users who share).")
     elseif sub == "block" or sub == "unblock" then
         local who = PD.CensusFullName(PD.SlashRest(msg, 2))
-        if not who or not PD.CensusValidNameRealm(who) then PD.Print("Usage: /pd census " .. sub .. " Name-Realm") return end
+        if not who or not PD.CensusValidNameRealm(who, true) then PD.Print("Usage: /pd census " .. sub .. " Name-Realm") return end
         local st = Store()
         if sub == "block" then
             st.blocked[string.lower(who)] = time()

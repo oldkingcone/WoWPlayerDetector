@@ -77,9 +77,13 @@ end
 local function ResolveFullName(e)
     local name = e.name
     if not UsableString(name) then return nil end
-    if name:find("-", 1, true) then return PD.CensusValidNameRealm(name) and name or nil end
+    if name:find("-", 1, true) then return PD.CensusValidNameRealm(name, true) and name or nil end
     local realm
-    if UsableString(e.guid) and GetPlayerInfoByGUID then
+    local surnameClient = PD.SecondNameIsSurname and PD.SecondNameIsSurname()
+    if surnameClient then
+        -- v4.5.10: on Forever the second return of GetPlayerInfoByGUID is the surname, not the realm
+        realm = PD.CensusMyRealm()
+    elseif UsableString(e.guid) and GetPlayerInfoByGUID then
         local ok, _, _, _, _, _, _, r = pcall(GetPlayerInfoByGUID, e.guid)
         if ok and Usable(r) and type(r) == "string" then realm = (r == "") and PD.CensusMyRealm() or r end
     end
@@ -90,7 +94,7 @@ local function ResolveFullName(e)
     end
     if not realm then return nil end   -- name-only entries are ambiguous across realms; not shared
     local full = name .. "-" .. tostring(realm):gsub("[%s%-]", "")
-    return PD.CensusValidNameRealm(full) and full or nil
+    return PD.CensusValidNameRealm(full, true) and full or nil
 end
 
 function PD.SharedKOSBuildMine()
@@ -106,7 +110,7 @@ function PD.SharedKOSBuildMine()
                     class = CLASS_IDS[class or ""] or 0,
                     level = math.max(0, math.min(200, tonumber(rec and rec.knownLevel) or 0)),
                     reason = ReasonCode(e),
-                    count = math.max(0, math.min(999, tonumber(rec and rec.killedUs) or 0)),
+                    count = math.max(0, math.min(999, (PD.CountedKilledUs and rec and PD.CountedKilledUs(rec)) or (tonumber(rec and rec.killedUs) or 0))),
                     seen = tonumber(e.lastSeenAt) or tonumber(e.addedAt) or time(),
                 }
             end
@@ -146,11 +150,11 @@ function PD.SharedKOSDecode(kind, f)
     for piece in (f[3] .. ","):gmatch("([^,]*),") do
         if #out >= 20 then return nil, "kos-too-many" end
         if kind == "R" then
-            if not PD.CensusValidNameRealm(piece) then return nil, "kos-bad-name" end
+            if not PD.CensusValidNameRealm(piece, true) then return nil, "kos-bad-name" end
             out[#out + 1] = { name = piece }
         else
             local name, class, level, reason, count, age = piece:match("^([^~]+)~(%d+)~(%d+)~([kcm])~(%d+)~(%d+)$")
-            if not name or not PD.CensusValidNameRealm(name) then return nil, "kos-bad-entry" end
+            if not name or not PD.CensusValidNameRealm(name, true) then return nil, "kos-bad-entry" end
             class, level, count, age = PD.CensusInt(class, 0, 13), PD.CensusInt(level, 0, 200), PD.CensusInt(count, 0, 999), PD.CensusInt(age, 0, 99999)
             if not (class and level and count and age) then return nil, "kos-bad-number" end
             out[#out + 1] = { name = name, class = class, level = level, reason = reason, count = count, age = age }
@@ -414,7 +418,14 @@ local function MineRows()
     for key, e in pairs((PD.db and PD.db.kos) or {}) do
         list[#list + 1] = { key = key, e = e }
     end
-    table.sort(list, function(a, b) return (a.e.addedAt or 0) > (b.e.addedAt or 0) end)
+    if PD.KOSSortRows then   -- v4.7.0: optional threat order
+        local rows, back = {}, {}
+        for i, x in ipairs(list) do rows[i] = x.e; back[x.e] = x end
+        PD.KOSSortRows(rows)
+        for i, e in ipairs(rows) do list[i] = back[e] end
+    else
+        table.sort(list, function(a, b) return (a.e.addedAt or 0) > (b.e.addedAt or 0) end)
+    end
     return list
 end
 
@@ -451,13 +462,18 @@ local function RefreshWindow()
                     RefreshWindow()
                 end)
             end
+            if row.profile then
+                local pname = (win.tab == "shared") and item.name or (item.e and item.e.name)
+                local pkey = (win.tab ~= "shared") and item.e and item.e.guid or nil
+                row.profile:SetScript("OnClick", function() if PD.ProfileOpen then PD.ProfileOpen(pname, pkey) end end)
+            end
             row:Show()
         else
             row:Hide()
         end
     end
     win.count:SetText(#rows .. (win.tab == "shared" and " shared entries" or " on your KOS list")
-        .. (#rows > ROWS and (" (" .. (offset + 1) .. "-" .. math.min(#rows, offset + ROWS) .. ", mouse wheel to scroll)") or ""))
+        .. (#rows > ROWS and (" (" .. (offset + 1) .. "-" .. math.min(#rows, offset + ROWS) .. ", scroll)") or ""))
 end
 PD.RefreshKOSWindow = RefreshWindow
 
@@ -500,7 +516,12 @@ function PD.ShowKOSWindow(tab)
             row.button:SetPoint("RIGHT", row, "RIGHT", 0, 0)
             row.text = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
             row.text:SetPoint("LEFT", row, "LEFT", 0, 0)
-            row.text:SetPoint("RIGHT", row.button, "LEFT", -6, 0)
+            -- v4.6.0: Profile button (read-only ganker profile)
+            row.profile = CreateFrame("Button", nil, row, "UIPanelButtonTemplate")
+            row.profile:SetSize(64, 20)
+            row.profile:SetPoint("RIGHT", row.button, "LEFT", -4, 0)
+            row.profile:SetText("Profile")
+            row.text:SetPoint("RIGHT", row.profile, "LEFT", -6, 0)
             row.text:SetJustifyH("LEFT")
             f.rows[i] = row
         end

@@ -1,11 +1,11 @@
 ## Interface: 16001
 ## Title: Player Detector
 ## Notes: Detects enemy players, tracks kills/ganks, highlights nameplates, and calculates threat scores. |cff00ff00ENHANCED|r
-## Author: You
-## Version: 4.5.6
+## Author: Oldkingcone
+## Version: 4.5.7
 ## IconTexture: Interface\AddOns\PlayerDetector\Media\MinimapIcon
 ## SavedVariables: PlayerDetectorDB
-## OptionalDeps: LibStub, OpenMap
+## OptionalDeps: LibStub, OpenMap, Spy, VanasKoS, KillOnSight, TrueSpy, ForeverSpy, SocialScoreForever
 ## AddonCompartmentFunc: PlayerDetector_OnAddonCompartmentClick
 ## AddonCompartmentFuncOnEnter: PlayerDetector_OnAddonCompartmentEnter
 ## AddonCompartmentFuncOnLeave: PlayerDetector_OnAddonCompartmentLeave
@@ -14,6 +14,7 @@ Core.lua
 Helpers.lua
 Utils.lua
 Driver.lua
+Plates.lua
 SpecCodex.lua
 Highlight.lua
 Tooltip.lua
@@ -32,13 +33,28 @@ Appearance.lua
 Banner.lua
 CardStack.lua
 CardFocus.lua
+CardClick.lua
+LevelTint.lua
 KOS.lua
 GankTracker.lua
+HistoryStore.lua
 GankReport.lua
 GankMap.lua
 GankersDialog.lua
 Census.lua
 SharedKOS.lua
+KOSImport.lua
+GuildWatch.lua
+QuietZones.lua
+RespawnCamp.lua
+Profiles.lua
+GankerThreat.lua
+Replay.lua
+StealthRadar.lua
+LastKnown.lua
+GroupTools.lua
+UpdateCheck.lua
+BoxMode.lua
 StatsWindow.lua
 OptionsPanel.lua
 ConfigWindow.lua
@@ -46,5 +62,7 @@ MinimapButton.lua
 LiveCombat.lua
 Radar.lua
 DetectionRange.lua
+HiddenPlates.lua
+Ring360.lua
 SelfTest.lua
 Commands.lua

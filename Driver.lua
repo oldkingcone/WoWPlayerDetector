@@ -168,8 +168,11 @@ local function ReportError(where, err)
     if PD.RecordAddonError then pcall(PD.RecordAddonError, "driver:" .. tostring(where), err) end
 end
 
+-- v4.7.0: per-job time (debugprofilestop, ms) for /pd perf; numbers only, no garbage
+D.profile = (D.profile ~= false)
 function D.OnUpdate(self)
     local now = GetTime()
+    local clock = D.profile and debugprofilestop or nil
     local st = D.stats
     st.frames = st.frames + 1
     local busy = false
@@ -204,7 +207,13 @@ function D.OnUpdate(self)
                 j.nextAt = nxt
                 j.runs = j.runs + 1
                 st.runs = st.runs + 1
+                local t0 = clock and clock()
                 local ok, res = pcall(j.fn, j.arg, j, now)
+                if t0 then
+                    local dt = clock() - t0
+                    j.ms = (j.ms or 0) + dt
+                    if dt > (j.maxMs or 0) then j.maxMs = dt end
+                end
                 if not ok then ReportError(j.name, res)
                 elseif res == SLEEP then j.active = false end
             end
@@ -251,13 +260,8 @@ PD.PerfCount = Count
 function PD.PerfReportLines()
     local lines = {}
     local function add(s) lines[#lines + 1] = s end
-    local memKB
-    if UpdateAddOnMemoryUsage and GetAddOnMemoryUsage then
-        pcall(UpdateAddOnMemoryUsage)
-        local ok, m = pcall(GetAddOnMemoryUsage, "PlayerDetector")
-        if ok and type(m) == "number" and not (issecretvalue and issecretvalue(m)) then memKB = m end
-    end
-    add(memKB and string.format("Memory: %.0f KB (%.2f MB)", memKB, memKB / 1024) or "Memory: n/a (GetAddOnMemoryUsage unavailable)")
+    local memKB, memNote = PD.PerfAddonMemory()
+    add(memKB and string.format("Memory: %.0f KB (%.2f MB)%s", memKB, memKB / 1024, memNote or "") or ("Memory: n/a (" .. tostring(memNote) .. ")"))
     local st = PD.DriverStats(true)
     local span = (st.span and st.span > 0) and st.span or 1
     add(string.format("Driver: %s | jobs awake %d, asleep %d | one-shots pending %d (pool %d) | %.1f frames/s, %.1f job runs/s, %.1f one-shots/s since last /pd perf | errors %d",
@@ -268,6 +272,12 @@ function PD.PerfReportLines()
         if j.active then awake[#awake + 1] = string.format("%s %.0fHz", tostring(j.name), 1 / math.max(0.01, j.interval or 1)) end
     end
     if #awake > 0 then add("  awake: " .. table.concat(awake, ", ")) end
+    add(PD.PerfJobTimeLine())
+    if PD.pace then
+        local P = PD.plates
+        add(string.format("Pace: %s (%d changes) | live plates %d (added %d, removed %d, healed %d)", tostring(PD.pace.mode), PD.pace.changes or 0,
+            P and P.n or 0, P and P.adds or 0, P and P.removes or 0, P and P.heals or 0))
+    end
     local hl = Count(PD.highlightFrames)
     local trailSegs = 0
     for _, f in pairs(PD.highlightFrames or {}) do trailSegs = trailSegs + Len(f._trailSegments) + Len(f._trailPool) end
@@ -289,6 +299,46 @@ function PD.PerfReportLines()
     add(string.format("Box refresh: %d unchanged (fast path), %d rebuilt (%.0f%% skipped)",
         fast, full, (fast + full) > 0 and (100 * fast / (fast + full)) or 0))
     return lines
+end
+
+-- v4.7.0: addon memory. UpdateAddOnMemoryUsage walks every addon's heap (slow,
+-- and protected in some client states): only out of combat, at most every 10 s.
+D.memAt, D.memKB = D.memAt or -1000, D.memKB
+function PD.PerfAddonMemory()
+    if not GetAddOnMemoryUsage then return nil, "GetAddOnMemoryUsage unavailable" end
+    local get = GetAddOnMemoryUsage
+    local upd = UpdateAddOnMemoryUsage
+    local note
+    local inCombat = InCombatLockdown and InCombatLockdown()
+    local now = GetTime()
+    if upd and not inCombat and now - D.memAt >= 10 then
+        local okU = pcall(upd)
+        if okU then D.memAt = now else note = " (refresh refused)" end
+    elseif inCombat then
+        note = " (not refreshed in combat)"
+    end
+    local ok, m = pcall(get, "PlayerDetector")
+    if ok and type(m) == "number" and not (issecretvalue and issecretvalue(m)) then D.memKB = m return m, note end
+    if D.memKB then return D.memKB, " (last reading)" end
+    return nil, "no reading"
+end
+
+-- "Job time: radar 1.20 ms (0.02 avg, 0.30 max) ..." (top 6 by total, since the last /pd perf)
+function PD.PerfJobTimeLine(reset)
+    local list = {}
+    for _, j in ipairs(D.jobs) do if (j.ms or 0) > 0 or (j.runs or 0) > 0 then list[#list + 1] = j end end
+    table.sort(list, function(a, b) return (a.ms or 0) > (b.ms or 0) end)
+    local parts, total = {}, 0
+    for i, j in ipairs(list) do
+        total = total + (j.ms or 0)
+        if i <= 6 then
+            local runs = math.max(1, (j.runs or 0) - (j.runsAtReport or 0))
+            parts[#parts + 1] = string.format("%s %.2f ms (%.3f avg, %.2f max)", tostring(j.name), j.ms or 0, (j.ms or 0) / runs, j.maxMs or 0)
+        end
+    end
+    local line = string.format("Job time since last /pd perf: %.2f ms total", total) .. (#parts > 0 and (" | " .. table.concat(parts, ", ")) or "")
+    if reset ~= false then for _, j in ipairs(D.jobs) do j.ms, j.maxMs, j.runsAtReport = 0, 0, j.runs end end
+    return line
 end
 
 function PD.PerfReport()

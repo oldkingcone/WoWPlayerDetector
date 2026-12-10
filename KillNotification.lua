@@ -28,11 +28,11 @@ function PD.BuildKillBanner(enemyName, enemyClass, enemySpec, enemyLevel, enemyG
     if #info > 0 then parts[#parts + 1] = "|cffcccccc" .. table.concat(info, " ") .. "|r" end
     local rec = PD.GetPvPRecordByGuidOrName and PD.GetPvPRecordByGuidOrName(enemyGuid, enemyName)
     local tags = {}
-    if rec and (tonumber(rec.killedUs) or 0) > 0 then tags[#tags + 1] = "|cff40ff40REVENGE|r" end
+    if rec and ((PD.CountedKilledUs and PD.CountedKilledUs(rec)) or (tonumber(rec.killedUs) or 0)) > 0 then tags[#tags + 1] = "|cff40ff40REVENGE|r" end
     if PD.KOSGet and PD.KOSGet(enemyName, enemyGuid) then tags[#tags + 1] = "|cffff2020KOS|r" end
     if #tags > 0 then parts[#parts + 1] = table.concat(tags, " ") end
     if rec then
-        parts[#parts + 1] = string.format("|cffaaaaaa%dk/%dd|r", tonumber(rec.weKilled) or 0, tonumber(rec.killedUs) or 0)
+        parts[#parts + 1] = string.format("|cffaaaaaa%dk/%dd|r", tonumber(rec.weKilled) or 0, (PD.CountedKilledUs and PD.CountedKilledUs(rec)) or (tonumber(rec.killedUs) or 0))
     end
     local tag, color = "ENEMY SLAIN", { 0.2, 1, 0.2 }
     streak = streak or 1

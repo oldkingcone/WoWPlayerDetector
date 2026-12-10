@@ -6,6 +6,7 @@
 ----------------------------------------------------------------------
 
 local PD = _G.PlayerDetector
+local UnitName = PD.UnitName   -- v4.5.10: name + surname folded into "First Last" (Forever); same return shape
 if not PD then error("PlayerDetector core not loaded before Rivals.lua!") end
 
 local IsSecretValue = issecretvalue
@@ -32,15 +33,16 @@ function PD.RawPlayerGUID(guid)
     return guid
 end
 
-local function ShortName(name)
+local function ShortName(name)   -- v4.5.10: the full "First Last" without a realm suffix
     if not UsableString(name) then return nil end
-    return string.match(name, "^[^-]+") or name
+    return (PD.SplitName and PD.SplitName(name)) or string.match(name, "^[^-]+") or name
 end
 
+-- v4.5.10: two full names are the same player only when the whole "First Last" matches (shared first names
+-- stay distinct). Records saved by 4.5.9 and older hold only a first name; that still matches the first word.
 local function SameName(a, b)
     if not UsableString(a) or not UsableString(b) then return false end
-    local la, lb = string.lower(a), string.lower(b)
-    return la == lb or string.lower(ShortName(a)) == string.lower(ShortName(b))
+    return PD.NamesMatch(a, b)
 end
 
 function PD.FormatAgo(ts)
@@ -62,6 +64,7 @@ PD.ENHANCEMENT_DEFAULTS = {
     deathMarkerStyle = "tombstone", -- v4.4.4: tombstone / bloodx / skull (old; looked like RareNet's pins)
     deathMarkerColor = "crimson",   -- v4.4.4: crimson / white / pink (tombstone and blood drop)
     extraSightings = true,      -- v4.4.1: mouseover / target's target / focus / party+raid targets / arena
+    offscreenPlates = true,     -- v4.5.8: nameplateShowOffscreen (plates of units behind the camera that fight you); out of combat, restored when off
     kosAlerts = true,          -- alert when a KOS player's nameplate appears
     kosSound = true,           -- play the special alert sound for KOS alerts
     kosAutoAdd = true,         -- v4.3: anyone who kills you is added to KOS (first death)
@@ -72,6 +75,32 @@ PD.ENHANCEMENT_DEFAULTS = {
     tooltipHistory = true,     -- add rivalry lines to enemy player tooltips
     mapPinSize = 100,          -- v4.3.2: world/mini map pin size (%), zoom-compensated
     mapPinHideAtMaxZoom = false, -- v4.3.2: hide our world map pins at full zoom
+    -- v4.7.0
+    historyCompact = true,      -- interned names, compact records, cold months packed (lossless, verified)
+    adaptivePolling = true,     -- fast in combat / enemies near, slow when resting with nobody around
+    cardSortThreat = false,     -- sort the enemy cards by ganker threat
+    kosSortThreat = false,      -- sort /pd kos by ganker threat
+    threatHalfLifeDays = 30,    -- ganker threat halves every N days
+    fightReplay = true,         -- record a compact timeline per encounter (/pd replay)
+    stealthRadar = true,        -- "stealther nearby" with the last bearing
+    stealthRadarSeconds = 20,
+    lastKnownPins = true,       -- last-known enemy positions on the world map
+    lastKnownMinimap = true,    -- ... and on the minimap
+    lastKnownMinutes = 5,       -- pins fade out over N minutes
+    groupCallouts = false,      -- opt-in: call KOS / gankers / stealthers / ganks to your group
+    groupCalloutChannel = "chat", -- "chat" (party/raid chat) or "addon" (addon message only)
+    groupCalloutGap = 10,       -- seconds between callouts
+    calloutThreatMin = 3,       -- threat needed for a ganker callout
+    gankSpotAlert = false,      -- opt-in: alert when a friendly player near you is ganked
+    allyKillCredit = true,      -- group members' killing blows on tracked enemies (kept apart from your kills)
+    sharedSightings = true,     -- silent: enemy sightings shared with your group via addon messages
+    sharedSightingsSend = true,
+    autoRaidMarker = false,     -- opt-in: skull your KOS target out of combat (needs a live check)
+    updateCheck = true,         -- v4.7.1: ask group/guild peers if a newer PlayerDetector is out
+    pvpTargetOnlyBoxes = true,  -- v4.7.3: in BGs/arenas, only your target keeps a box while an enemy player is selected
+    worldPvpTargetOnlyBoxes = true, -- v4.7.3: the same in the open world (default ON; no combat gate)
+    ring360 = true,             -- v4.7.5: 360 detection ring (alerts / radar from every source, not only plates in view)
+    boxesWithoutPlates = true,  -- v4.7.4: keep boxes when the user turns enemy nameplates off (hide Blizzard visuals, keep the plate for position)
 }
 
 function PD.GetSetting(key)
@@ -246,7 +275,13 @@ local function StampRecord(rec, name, guid, opts)
     end
     if UsableString(opts.class) then rec.class = opts.class end
     local lvl = tonumber(opts.level)
-    if lvl and lvl > 0 then rec.knownLevel = lvl end
+    if lvl and lvl > 0 then
+        if rec.knownLevel ~= lvl then   -- v4.6.0: level history for /pd profile (written on change only)
+            if type(rec.levelHistory) ~= "table" then rec.levelHistory = {} end
+            rec.levelHistory[lvl] = time()
+        end
+        rec.knownLevel = lvl
+    end
 
     -- Fill class/race/level from the client when the GUID is known.
     if (not rec.class or not rec.race) and UsableString(guid) and GetPlayerInfoByGUID then
@@ -254,6 +289,7 @@ local function StampRecord(rec, name, guid, opts)
         if ok then
             if UsableString(engClass) then rec.class = rec.class or engClass end
             if UsableString(engRace) then rec.race = rec.race or engRace end
+            if UsableString(pName) and PD.JoinName then pName, pRealm = PD.JoinName(pName, pRealm) end   -- v4.5.10: surname slot
             if UsableString(pName) and not rec.name then rec.name = pName end
             if UsableString(pRealm) and not rec.realm then rec.realm = pRealm end
             if Usable(pLevel) and tonumber(pLevel) and tonumber(pLevel) > 0 then rec.knownLevel = tonumber(pLevel) end
@@ -319,6 +355,10 @@ function PD.GetPlayerNote(name, guid)
     if key and notes[key] then return notes[key].text end
     if UsableString(name) then
         local n = notes[NoteKey(name)] or notes["NAME:" .. string.upper(ShortName(name) or name)]
+        if not n then   -- a note saved under a first name only (4.5.9 and older)
+            local f = PD.NameWords(ShortName(name) or name)
+            n = f and notes["NAME:" .. string.upper(f)]
+        end
         return n and n.text
     end
     return nil
@@ -403,6 +443,7 @@ local function OnDeath(entry, killerName, source)
     local s = PD.session
     s.deaths = s.deaths + 1
     if not entry then return end
+    if entry.kind and entry.kind ~= "pvp" then return end   -- v4.5.7
     s.pvpDeaths = s.pvpDeaths + 1
 
     local now = time()
@@ -485,6 +526,7 @@ if OriginalRecordKill then
     function PD.RecordEnemyPlayerKill(destGUID, destName, event, opts)
         local recorded = OriginalRecordKill(destGUID, destName, event, opts)
         if recorded then
+            if PD.ReplayNote then PD.ReplayNote("V", destName) end   -- v4.7.0 fight replay
             local ok, err = pcall(OnKillRecorded, destGUID, destName, opts or {})
             if not ok and PD.RecordAddonError then PD.RecordAddonError("kill-handler", err) end
         end
@@ -695,7 +737,7 @@ end
 ----------------------------------------------------------------------
 local function TargetOrArg(msg)
     local rest = PD.SlashRest(msg, 1)
-    if rest ~= "" then return rest end
+    if rest ~= "" then return PD.CleanName(rest) or rest end
     if UnitExists("target") and UnitIsPlayer("target") then
         local name = UnitName("target")
         if UsableString(name) then return name end
@@ -717,11 +759,13 @@ end, { "  /pd victims [n]      - Enemies you killed most" })
 
 PD.RegisterCommand("note", function(args, msg)
     local rest = PD.SlashRest(msg, 1)
-    local name, text = rest:match("^(%S+)%s*(.*)$")
+    -- v4.5.10: "First Last" is one name; the note follows ' - ' or '|' (quotes optional)
+    local name, realm, text, why = PD.ParseNameAndReason(rest)
     if not name then
-        PD.Print("Usage: /pd note <name> <text>   (no text clears the note)")
+        PD.Print("Usage: /pd note <First Last> - <text>   (no text clears the note)")
         return
     end
+    if realm then name = name .. "-" .. realm end
     PD.SetPlayerNote(name, text)
     PD.Print((text ~= "" and "Note saved for " or "Note cleared for ") .. name)
 end, { "  /pd note <name> [text] - Attach a note to an enemy (blank clears)" })

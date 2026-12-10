@@ -8,6 +8,7 @@
 ----------------------------------------------------------------------
 
 local PD = _G.PlayerDetector
+local UnitName = PD.UnitName   -- v4.5.10: name + surname folded into "First Last" (Forever); same return shape
 if not PD then error("PlayerDetector core not loaded before GankersDialog.lua!") end
 
 local ROW_H = 18
@@ -236,7 +237,7 @@ local function RefreshDetails()
     if class then ident[#ident + 1] = Titleize(class) end
     dlg.ident:SetText((#ident > 0 and table.concat(ident, " ") or "Level/race/class unknown")
         .. (guild and ("  <" .. guild .. ">") or "  |cff888888(guild unknown)|r"))
-    local killedUs = rec and tonumber(rec.killedUs) or 0
+    local killedUs = rec and ((PD.CountedKilledUs and PD.CountedKilledUs(rec)) or (tonumber(rec.killedUs) or 0)) or 0
     local weKilled = rec and tonumber(rec.weKilled) or 0
     local firstSeen = rec and (rec.firstSeenAt or rec.firstSeen)
     local lastSeen = rec and rec.lastSeenAt
@@ -267,9 +268,8 @@ local function RefreshList(selectName)
     local list = dlg.list
     local pick = 1
     if selectName then
-        local want = string.lower(string.match(selectName, "^[^-]+") or selectName)
         for i, g in ipairs(state.gankers) do
-            if g.name and string.lower(string.match(g.name, "^[^-]+") or g.name) == want then pick = i break end
+            if g.name and PD.NamesMatch(g.name, selectName) then pick = i break end   -- v4.5.10: full "First Last"
         end
     end
     list.selected = pick
@@ -336,6 +336,15 @@ local function Build()
         if not g then return end
         if PD.KOSGet(g.name, g.guid) then PD.KOSRemove(g.name) else PD.KOSAdd(g.name, g.guid, "ganked you", false) end
         RefreshDetails()
+    end)
+    -- v4.6.0: read-only ganker profile for the selected player
+    f.profileButton = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+    f.profileButton:SetSize(70, 20)
+    f.profileButton:SetPoint("RIGHT", f.kosButton, "LEFT", -4, 0)
+    f.profileButton:SetText("Profile")
+    f.profileButton:SetScript("OnClick", function()
+        local g = state.selected
+        if g and PD.ProfileOpen then PD.ProfileOpen(g.name, g.guid) end
     end)
 
     -- Map of the selected encounter + its details

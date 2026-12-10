@@ -34,6 +34,7 @@ for k, v in pairs(DEFAULTS) do
     if PD.ENHANCEMENT_DEFAULTS[k] == nil then PD.ENHANCEMENT_DEFAULTS[k] = v end
 end
 PD.CARD_STACK_DIMENSIONS = { width = CARD_W, height = CARD_H, gap = CARD_GAP, more = MORE_H }
+PD.CARD_LOCKED_HINT = "|cffff9900click after combat|r |cffaaaaaa(the card list was busy when the fight began)|r"
 
 local S = PD.cardStack or { cards = {}, rows = {}, ticking = false }
 PD.cardStack = S
@@ -68,7 +69,7 @@ local function Container()
     f:SetMovable(true)
     f:RegisterForDrag("LeftButton")
     f:SetScript("OnDragStart", function(self) if not PD.GetSetting("cardStackLocked") then self:StartMoving() end end)
-    f:SetScript("OnDragStop", function(self) self:StopMovingOrSizing(); SavePosition(self) end)
+    f:SetScript("OnDragStop", function(self) self:StopMovingOrSizing(); SavePosition(self); if PD.CardClickPlace then PD.CardClickPlace() end end)
     f.handle = f:CreateTexture(nil, "BACKGROUND")
     f.handle:SetAllPoints(f)
     f.handle:SetColorTexture(0.2, 0.6, 1, 0.25)
@@ -132,7 +133,7 @@ local function Row(i)
 end
 
 local TARGET_GOLD = { r = 1, g = 0.82, b = 0 }
-function PD.CardStackApplyPosition() if S.frame then ApplyPosition(S.frame) end end   -- v4.3.7 (/pd reset ui)
+function PD.CardStackApplyPosition() if S.frame then ApplyPosition(S.frame); if PD.CardClickPlace then PD.CardClickPlace() end end end   -- v4.3.7 (/pd reset ui)
 
 -- Fill a card frame from a card record. opts.target = "stack" draws the
 -- TARGET accent; opts.hint replaces the gear line (hover with no plate).
@@ -142,7 +143,8 @@ function PD.CardStackFillCard(r, c, opts)
     opts = opts or NO_OPTS
     local cc = ClassColor(c.class)
     local who = cc .. tostring(c.name or "?") .. "|r"
-    local lvl = tonumber(c.level) and (" " .. c.level) or ""
+    local lvl = PD.LevelText and PD.LevelText(c.level) or (tonumber(c.level) and tostring(c.level) or "")   -- v4.6.0: coloured by level gap
+    if lvl ~= "" then lvl = " " .. lvl .. "|cffcccccc" end
     local what = (c.spec and c.spec ~= "Unknown" and (c.spec .. " ") or "") .. tostring(c.class or "")
     local all = tagScratch
     for i = #all, 1, -1 do all[i] = nil end
@@ -166,6 +168,7 @@ function PD.CardStackFillCard(r, c, opts)
     local col = (opts.target and TARGET_GOLD) or (RAID_CLASS_COLORS and RAID_CLASS_COLORS[c.class or ""])
     if col then r.accent:SetColorTexture(col.r, col.g, col.b, 1) else r.accent:SetColorTexture(1, 1, 1, 1) end
     r.accent:SetWidth(opts.target and 6 or 3)
+    if PD.LevelTintCard then PD.LevelTintCard(r, c) end   -- v4.6.0: border by level gap
     r.guid = c.guid
 end
 
@@ -184,6 +187,12 @@ function PD.CardStackUpdate(guid, data)
     S.seq = c.seq
     c.ver = (c.ver or 0) + 1   -- v4.4.1: row redraw only when the card changed
     c.leaving, c.alpha = nil, 1
+    -- v4.7.0: ganker threat (decayed gank history), refreshed when the history changed
+    local hg = PD.history and PD.history.gen or 0
+    if PD.GankerThreat and (isNew or c._gtGen ~= hg) and type(c.name) == "string" then
+        local okT, v = pcall(PD.GankerThreat, c.name, guid)
+        c.gankerThreat, c._gtGen = okT and v or 0, hg
+    end
     S.cards[guid] = c
     PD.CardStackRefresh()
     -- v4.3.7: a new enemy also gets a top banner line (throttled), so the
@@ -192,7 +201,7 @@ function PD.CardStackUpdate(guid, data)
         local who = (type(data.name) == "string" and data.name) or "Enemy player"
         local lvl = tonumber(data.level)
         pcall(PD.ShowBanner, { key = "spotted", cooldown = 30, tag = "ENEMY NEARBY",
-            text = who .. (lvl and lvl > 0 and (" lvl " .. lvl) or "") .. (data.anonymous and "  |cffaaaaaa(identity hidden)|r" or ""),
+            text = who .. ((lvl and lvl ~= 0) and (" lvl " .. (PD.LevelText and PD.LevelText(lvl) or lvl)) or "") .. (data.anonymous and "  |cffaaaaaa(identity hidden)|r" or ""),
             icon = PD.BANNER_ICONS and PD.BANNER_ICONS.alert, color = { 1, 0.35, 0.2 }, duration = 3 })
     end
 end
@@ -260,6 +269,10 @@ local function CardLess(a, b)
     local oa = (a.liveTags and a.liveTags["ON YOU"]) and 1 or 0
     local ob = (b.liveTags and b.liveTags["ON YOU"]) and 1 or 0
     if oa ~= ob then return oa > ob end                     -- v4.4.0: enemies on you first
+    if S.sortThreat then                                    -- v4.7.0: optional ganker-threat order
+        local ga, gb = a.gankerThreat or 0, b.gankerThreat or 0
+        if ga ~= gb then return ga > gb end
+    end
     if (a.threatScore or 0) ~= (b.threatScore or 0) then return (a.threatScore or 0) > (b.threatScore or 0) end
     return (a.seq or 0) > (b.seq or 0)                       -- then most recent
 end
@@ -267,6 +280,7 @@ local sortScratch = {}
 local function Sorted()
     local list = sortScratch
     for i = #list, 1, -1 do list[i] = nil end
+    S.sortThreat = PD.GetSetting and PD.GetSetting("cardSortThreat") == true
     local n = 0
     for _, c in pairs(S.cards) do n = n + 1; list[n] = c end
     if n > 1 then table.sort(list, CardLess) end
@@ -277,6 +291,7 @@ end
 -- (v4.4.1: the returned table is reused by the next call)
 local layoutOut = { cards = {}, more = 0 }
 local slotPool = {}
+local frozenUsed = {}
 function PD.CardStackLayout()
     local list = Sorted()
     local maxN = math.max(1, math.min(10, tonumber(PD.GetSetting("cardStackMax")) or 5))
@@ -285,13 +300,37 @@ function PD.CardStackLayout()
     for i = #slots, 1, -1 do slots[i] = nil end
     out.more, out.moreY = 0, nil
     local y, k = 0, 0
+    -- v4.6.0: in combat the click buttons cannot be re-pointed, so every slot whose button is bound
+    -- keeps showing the player that button targets (a ghost row if that card left); the other cards
+    -- fill the free slots below and carry the "click after combat" hint (CardClick.lua).
+    local frozen = PD.CardClickFrozenSlots and PD.CardClickFrozenSlots()
+    if frozen then
+        for kk in pairs(frozenUsed) do frozenUsed[kk] = nil end
+        local nf = #frozen
+        if nf > maxN then nf = maxN end
+        for i = 1, nf do
+            local key = frozen[i]
+            local c = S.cards[key] or (PD.CardClickGhost and PD.CardClickGhost(i))
+            if c then
+                k = k + 1
+                local slot = slotPool[k]
+                if not slot then slot = {}; slotPool[k] = slot end
+                slot.card, slot.y, slot.h, slot.w, slot.locked = c, -y, CARD_H, CARD_W, false
+                slots[k] = slot
+                y = y + CARD_H + CARD_GAP
+                frozenUsed[c] = true
+            end
+        end
+    end
     for i = 1, #list do
         local c = list[i]
-        if i <= maxN then
+        if frozen and frozenUsed[c] then
+            -- already pinned to its bound slot
+        elseif k < maxN then
             k = k + 1
             local slot = slotPool[k]
             if not slot then slot = {}; slotPool[k] = slot end
-            slot.card, slot.y, slot.h, slot.w = c, -y, CARD_H, CARD_W
+            slot.card, slot.y, slot.h, slot.w, slot.locked = c, -y, CARD_H, CARD_W, frozen and true or false
             slots[k] = slot
             y = y + CARD_H + CARD_GAP
         elseif not c.leaving then
@@ -343,8 +382,11 @@ function PD.CardStackRender()
     local f = Container()
     local unlocked = not PD.GetSetting("cardStackLocked")
     if not PD.GetSetting("cardStackEnabled") then
-        f:Hide()
-        return
+        if not (PD.CardClickPinned and PD.CardClickPinned()) then   -- v4.6.0: bound buttons stay matched until combat ends
+            f:Hide()
+            if PD.CardClickAfterRender then PD.CardClickAfterRender(nil, f) end
+            return
+        end
     end
     S.dirty = false
     local gen = PD.settingsGen or 0
@@ -360,6 +402,7 @@ function PD.CardStackRender()
         end
         local isTarget = (S.targetGuid ~= nil and c.guid == S.targetGuid)
         local hint = (S.hoverGuid ~= nil and c.guid == S.hoverGuid) and S.hoverHint or nil
+        if hint == nil and slot.locked then hint = PD.CARD_LOCKED_HINT end   -- v4.6.0
         if r._card ~= c or r._ver ~= c.ver or r._isTarget ~= isTarget or r._hint ~= hint or r._gen ~= gen then
             fillOpts.target, fillOpts.hint = isTarget, hint
             PD.CardStackFillCard(r, c, fillOpts)
@@ -389,7 +432,9 @@ function PD.CardStackRender()
     end
     if S.height ~= L.height then f:SetHeight(L.height); S.height = L.height end
     S.lastLayout = L
-    if n > 0 or unlocked then f:Show() else f:Hide() end
+    local pinned = PD.CardClickPinned and PD.CardClickPinned()   -- v4.6.0: a bound button never floats over nothing
+    if n > 0 or unlocked or pinned then f:Show() else f:Hide() end
+    if PD.CardClickAfterRender then PD.CardClickAfterRender(L, f) end   -- v4.6.0: click buttons follow the rows
 end
 
 function PD.CardStackApplyLock()
@@ -398,6 +443,7 @@ function PD.CardStackApplyLock()
     local locked = PD.GetSetting("cardStackLocked") and true or false
     f:EnableMouse(not locked)
     if locked then f.handle:Hide(); f.handleText:Hide() else f.handle:Show(); f.handleText:Show() end
+    if PD.CardClickSync then PD.CardClickSync() end   -- v4.6.0: buttons step aside while you drag
 end
 
 function PD.CardStackApplyScale()
@@ -406,6 +452,7 @@ function PD.CardStackApplyScale()
     local pct = math.max(50, math.min(200, tonumber(PD.GetSetting("cardStackScale")) or 100))
     f:SetScale(pct / 100)
     f:SetAlpha(math.max(20, math.min(100, tonumber(PD.GetSetting("cardAlpha")) or 100)) / 100)   -- v4.5.0
+    if PD.CardClickPlace then PD.CardClickPlace() end   -- v4.6.0
 end
 
 -- v4.5.0: card style (background opacity) on every card built so far (stack + target card)
@@ -429,6 +476,7 @@ PD.RegisterCommand("cards", function(args)
     elseif sub == "reset" then
         if PD.db and PD.db.settings then PD.db.settings.cardStackPos = nil end
         ApplyPosition(Container())
+        if PD.CardClickPlace then PD.CardClickPlace() end
         PD.Print("Card stack position reset.")
     elseif sub == "max" and tonumber(args[3]) then
         PD.SetSetting("cardStackMax", math.max(1, math.min(10, math.floor(tonumber(args[3])))))
@@ -442,6 +490,8 @@ PD.RegisterCommand("cards", function(args)
         PD.SetSetting("cardStackEnabled", sub == "on")
         PD.CardStackRender()
         PD.Print("Enemy card stack " .. (sub == "on" and "ON" or "OFF") .. ".")
+    elseif sub == "click" and PD.CardClickCommand then
+        PD.CardClickCommand(args)
     elseif (sub == "target" or sub == "hover") and PD.CardFocusCommand then
         PD.CardFocusCommand(args)
     elseif sub == "test" then
@@ -460,13 +510,14 @@ PD.RegisterCommand("cards", function(args)
         PD.Print("Showing demo cards (they fade after " .. STALE_AFTER .. "s).")
     else
         PD.Print("Usage: /pd cards lock|unlock|reset|max N|scale 50-200|on|off|test")
-        PD.Print("       /pd cards target on|off|side auto|left|right|scale 50-200 ; /pd cards hover on|off")
+        PD.Print("       /pd cards target on|off|side auto|left|right|scale 50-200 ; /pd cards hover on|off ; /pd cards click on|off")
     end
 end, {
     "  /pd cards unlock|lock|reset - Move the enemy card stack (position saved)",
     "  /pd cards max N | scale P | on|off | test - Card count (1-10), scale %, toggle, demo",
     "  /pd cards target on|off|side auto|left|right|scale P - Card beside your target's box",
-    "  /pd cards hover on|off - Mouse over a card to highlight that player in the world",
+    "  /pd cards hover on|off - Mouse over a card: arrow over that player in the world (radar points when off screen)",
+    "  /pd cards click on|off - Click a card: left = target, right = focus, shift = profile (set out of combat)",
 })
 
 -- v4.3.7: load marker (last line; missing in /pd selftest = this file stopped with an error)

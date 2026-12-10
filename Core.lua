@@ -20,12 +20,176 @@ local function SafeValue(fn, ...)
 end
 -- v4.3.7: secret-safe identity reads for comparisons (a secret compared with == errors in the client)
 function PD.SafeUnitGUID(unit) return SafeValue(UnitGUID, unit) end
+
+----------------------------------------------------------------------
+-- v4.5.10: player names on WoW Forever are "First Last".
+--   * UnitName(unit) / GetPlayerInfoByGUID return TWO values on Forever: the first name and the
+--     SURNAME (Blizzard_FrameXMLUtil/Camelot/NameUtil.lua: FormatUnitNameForDisplay does
+--     name .. CHARACTERNAME_SURNAME_SEPARATOR .. surname, a space). Classic puts the REALM in
+--     that second slot. Every PlayerDetector call that kept only the first return stored
+--     "Fetto" for "Fetto Vandike" (4.5.9 and older).
+--   * The canonical name inside PlayerDetector is "First Last" (a space). A hyphen is only ever
+--     the realm separator ("First Last-Realm", "Name-Realm"); the Spy-style "First-Last" is
+--     understood on a surname client and turned into "First Last".
+-- PD.UnitName(unit) is a drop-in for UnitName: same return shape (name, realm), but on a
+-- surname client the surname is folded into the name and the second return is nil.
+----------------------------------------------------------------------
+local nameJoinCache, nameJoinCount = {}, 0
+local function SecondIsSurname()
+    local f = rawget(_G, "RegionalUniqueNamesEnabled")
+    if type(f) == "function" then
+        local ok, v = pcall(f)
+        if ok and v == true then return true end
+    end
+    local nu = rawget(_G, "C_NameUtil")
+    return type(nu) == "table" and nu.ReplaceSurnameSeparatorWithLinkSeparator ~= nil
+end
+PD.SecondNameIsSurname = SecondIsSurname
+
+-- name, second -> "First Last" on a surname client (cached: no string garbage per call once warm)
+function PD.JoinName(name, second)
+    if name == nil then return nil, second end
+    if IsSecretValue and (IsSecretValue(name) or IsSecretValue(second)) then return name, second end
+    if type(name) ~= "string" or type(second) ~= "string" or second == "" then return name, second end
+    if not SecondIsSurname() then return name, second end
+    if string.find(name, " ", 1, true) then return name, nil end   -- already "First Last"
+    local bucket = nameJoinCache[name]
+    if not bucket then
+        if nameJoinCount > 4096 then
+            for k in pairs(nameJoinCache) do nameJoinCache[k] = nil end
+            nameJoinCount = 0
+        end
+        bucket = {}
+        nameJoinCache[name] = bucket
+    end
+    local full = bucket[second]
+    if not full then
+        full = name .. " " .. second
+        bucket[second] = full
+        nameJoinCount = nameJoinCount + 1
+    end
+    return full, nil
+end
+function PD.UnitName(unit)
+    local a, b = _G.UnitName(unit)   -- looked up at call time (nothing captured)
+    return PD.JoinName(a, b)
+end
+local UnitName = PD.UnitName
+
+-- Name text helpers (typed commands, saved data, strings from other addons).
+-- CleanName: strips straight/curly quotes and extra spaces ("\"Fetto  Vandike\"" -> "Fetto Vandike").
+function PD.CleanName(s)
+    if type(s) ~= "string" or (IsSecretValue and IsSecretValue(s)) then return nil end
+    s = s:gsub('["`]', ""):gsub("\226\128[\152\153\156\157\158\159]", ""):gsub("\194[\171\187]", "")
+    s = s:gsub("^'+", ""):gsub("'+$", ""):gsub("'%s", " "):gsub("%s'", " ")
+    s = s:gsub("%s+", " "):gsub("^ ", ""):gsub(" $", "")
+    if s == "" then return nil end
+    return s
+end
+-- SplitName: "First Last-Realm" -> "First Last", "Realm"; "Name-Realm" -> "Name", "Realm"; "First-Last"
+-- (Spy form) -> "First Last" on a surname client. The hyphen never belongs to the player name itself.
+function PD.SplitName(raw)
+    local s = PD.CleanName(raw)
+    if not s then return nil, nil end
+    if string.find(s, " ", 1, true) then
+        local b, r = string.match(s, "^(.-)%-([^%-%s]+)$")
+        if b and b ~= "" then return b, r end
+        return s, nil
+    end
+    local b, r = string.match(s, "^([^%-]+)%-([^%-]+)$")
+    if b then
+        if SecondIsSurname() then return b .. " " .. r, nil end
+        return b, r
+    end
+    return s, nil
+end
+function PD.NameWords(base)
+    local first, rest = string.match(base or "", "^(%S+)%s*(.-)$")
+    return first, (rest ~= "" and rest or nil)
+end
+-- a first name alone (a legacy one-word entry) matches the first word of a full name
+function PD.NamesMatch(a, b)
+    local ba, bb = PD.SplitName(a), PD.SplitName(b)
+    if not ba or not bb then return false end
+    local la, lb = string.lower(ba), string.lower(bb)
+    if la == lb then return true end
+    local fa, ra = PD.NameWords(la)
+    local fb, rb = PD.NameWords(lb)
+    if (not ra) and rb and fa == fb then return true end
+    if (not rb) and ra and fa == fb then return true end
+    return false
+end
+-- Title-case names typed in one case ("fetto vandike" -> "Fetto Vandike"); mixed case is kept.
+function PD.TidyName(base)
+    if type(base) ~= "string" then return base end
+    if string.find(base, "%l") and string.find(base, "%u") then return base end
+    return (base:gsub("(%a)([%a']*)", function(a, b) return string.upper(a) .. string.lower(b) end))
+end
+-- one or two plain words made of letters; nothing else is a player name
+function PD.IsPlausibleName(base)
+    if type(base) ~= "string" or base == "" or #base > 40 then return false end
+    local first, rest = PD.NameWords(base)
+    if not first then return false end
+    local function word(w) return #w >= 2 and #w <= 20 and string.match(w, "^[%a\128-\255']+$") ~= nil end
+    if not word(first) then return false end
+    if rest and (string.find(rest, " ", 1, true) or not word(rest)) then return false end
+    return true
+end
+-- "First Last - reason", "First Last|reason", "\"First Last\" reason", "First Last" ->
+--   name ("First Last", realm-less), realm, reason.  nil, nil, nil, why   when it is not a name.
+-- Separators between the name and a reason: " - " (also en/em dash) or "|". The name is everything before.
+function PD.ParseNameAndReason(rest)
+    if type(rest) ~= "string" then return nil, nil, nil, "empty" end
+    rest = rest:gsub("^%s+", ""):gsub("%s+$", "")
+    if rest == "" then return nil, nil, nil, "empty" end
+    local rawName, reason
+    local open = string.match(rest, '^(["`]+)') or string.match(rest, "^(\226\128[\152\156\158])") or string.match(rest, "^(\194\171)")
+    if open then
+        local after = string.sub(rest, #open + 1)
+        local close = string.find(after, '["`]') or string.find(after, "\226\128[\153\157]") or string.find(after, "\194\187")
+        if close then
+            rawName = string.sub(after, 1, close - 1)
+            reason = string.sub(after, close):gsub('^["`]+', ""):gsub("^\226\128[\153\157]", ""):gsub("^\194\187", "")
+        end
+    end
+    if not rawName then
+        local a = string.find(rest, "|", 1, true)
+        local b, be = string.find(rest, "%s[%-\226\128\147\148]+%s")
+        local d, de = string.find(rest, "%s\226\128[\147\148]%s")
+        local cut, cutEnd = nil, nil
+        for _, p in ipairs({ a and { a, a } or false, b and { b, be } or false, d and { d, de } or false }) do
+            if p and (not cut or p[1] < cut) then cut, cutEnd = p[1], p[2] end
+        end
+        if cut then
+            rawName, reason = string.sub(rest, 1, cut - 1), string.sub(rest, cutEnd + 1)
+        elseif SecondIsSurname() then
+            -- Forever: the name is one or two words. More words need a separator, so a name is never guessed.
+            local n = 0
+            for _ in string.gmatch(rest, "%S+") do n = n + 1 end
+            if n > 2 and not string.find(rest, "%-%a") then
+                return nil, nil, nil, "put ' - ' (or |) between the name and the reason"
+            end
+            rawName, reason = rest, ""
+        else
+            -- Classic-style one-word names: the first word is the name, the rest is the reason (as before)
+            rawName, reason = string.match(rest, "^(%S+)%s*(.*)$")
+        end
+    end
+    reason = (reason or ""):gsub("^[%s%-|:]+", ""):gsub("%s+$", "")
+    local base, realm = PD.SplitName(rawName)
+    if not base then return nil, nil, nil, "empty" end
+    if not PD.IsPlausibleName(base) then return nil, nil, nil, "not a player name: " .. string.sub(base, 1, 40) end
+    return PD.TidyName(base), realm, reason
+end
 function PD.SafeUnitName(unit) return SafeValue(UnitName, unit) end
 
 -- Global GetAddOnMetadata is absent on Forever; the C_AddOns version is the live one.
 local GetAddOnMetadataCompat = (C_AddOns and C_AddOns.GetAddOnMetadata) or rawget(_G, "GetAddOnMetadata")
 PD.ADDON_VERSION = GetAddOnMetadataCompat and (GetAddOnMetadataCompat(ADDON_NAME, "Version") or "unknown") or "unknown"
-PD.CODE_VERSION = "4.5.6"   -- v4.3.7: must equal the TOC Version; /pd selftest flags a mixed install
+PD.VERSION = "4.7.5"
+PD.CODE_VERSION = PD.VERSION   -- must equal the TOC Version; /pd selftest flags a mixed install
+PD.BUILD = 40705               -- unique number for the in-game update check (major*10000+minor*100+patch)
+PD.UPDATE_URLS = { curseforge = "", github = "" }
 PD.ADDON_MSG_PREFIX = "PD4SYNC"
 PD.ADDON_PROTO_VERSION = "1"
 
@@ -90,6 +254,7 @@ PD.alerted = {}  -- [guid] = true if enemy already alerted this session
 
 -- Alert cooldown constants (seconds)
 PD.SPOTTED_ALERT_COOLDOWN = 300  -- 5 minutes between spotted chat alerts
+PD.ANON_SPOTTED_COOLDOWN = 15    -- v4.5.8: spotted alerts for plates whose name/GUID the client hides (shared)
 PD.ENEMY_DETECTED_SOUND_COOLDOWN = 600  -- 10 minutes between detected-enemy sounds per GUID
 PD.TARGET_ALERT_COOLDOWN = 60  -- 1 minute between target alerts
 PD.RANGED_ALERT_COOLDOWN = 12  -- seconds between ranged attack alerts per enemy
@@ -227,7 +392,7 @@ function PD.GetPresenceStats()
     if PD.db.pvpRecord then
         for guid, rec in pairs(PD.db.pvpRecord) do
             local weKilled = tonumber(rec and rec.weKilled) or 0
-            local killedUs = tonumber(rec and rec.killedUs) or 0
+            local killedUs = (PD.CountedKilledUs and PD.CountedKilledUs(rec)) or (tonumber(rec and rec.killedUs) or 0)
             stats.totalKills = stats.totalKills + weKilled
             stats.totalDeaths = stats.totalDeaths + killedUs
             if weKilled > 0 then
@@ -530,7 +695,7 @@ function PD.HandleAddonMessage(prefix, message, channel, sender)
     if prefix ~= PD.ADDON_MSG_PREFIX then return end
     local playerName = UnitName("player")
     local senderShort = sender and (sender:match("^[^-]+") or sender) or ""
-    if playerName and senderShort == playerName then
+    if playerName and (senderShort == playerName or (sender and PD.NamesMatch(sender, playerName))) then   -- v4.5.10: "First Last"
         return
     end
 
@@ -942,6 +1107,7 @@ PD.perfStats = {
 function PD.ScanTick()
     local ok, err = pcall(PD.ScanForEnemies)
     if not ok and PD.debugMode then PD.Debug("ScanForEnemies error: " .. tostring(err)) end
+    if PD.PaceUpdate then pcall(PD.PaceUpdate) end   -- v4.7.0: fast / normal / slow polling
     local L = PD.live
     if L and (L.plateCount or 0) <= 0 and not (UnitExists and UnitExists("target")) then
         return PD.DRIVER_SLEEP
@@ -1004,6 +1170,7 @@ function PD.MigrateLegacyPvPRecords()
 
     local function MergeRecords(target, source)
         target.killedUs = (tonumber(target.killedUs) or 0) + (tonumber(source.killedUs) or 0)
+        target.killedUsFlagged = (tonumber(target.killedUsFlagged) or 0) + (tonumber(source.killedUsFlagged) or 0)
         target.weKilled = (tonumber(target.weKilled) or 0) + (tonumber(source.weKilled) or 0)
 
         target.reasons = target.reasons or {}
@@ -1377,6 +1544,8 @@ PD.frame:SetScript("OnEvent", function(self, event, ...)
         -- v4.3.7: every step isolated - one failing migration on old saved
         -- data no longer stops the rest (the enhancement load hooks used to
         -- run last and were skipped by any earlier error).
+        -- v4.7.0: compact history records need their readers before any migration reads them
+        if PD.HistoryAttach then PD.RunInitStep("history-attach", PD.HistoryAttach) end
         PD.RunInitStep("migrate-pvp-records", PD.MigrateLegacyPvPRecords)
         PD.RunInitStep("migrate-kill-log", PD.MigrateLegacyPvPKillLog)
         PD.RunInitStep("cleanup-old-data", PD.CleanupOldData)
@@ -1394,6 +1563,7 @@ PD.frame:SetScript("OnEvent", function(self, event, ...)
 
     elseif event == "PLAYER_ENTERING_WORLD" then
         PD.playerGUID = UnitGUID("player")
+        if PD.PlateRebuild then pcall(PD.PlateRebuild) end   -- v4.7.0: plates that exist at zone-in
         PD.CachePlayerSpec()
         PD.UpdateCurrentZone()
         PD.RecordLocalAddonPresence()
@@ -1477,6 +1647,7 @@ PD.frame:SetScript("OnEvent", function(self, event, ...)
 
     elseif event == "NAME_PLATE_UNIT_ADDED" then
         local unit = ...
+        if PD.PlateAdd then PD.PlateAdd(unit) end   -- v4.7.0: live plate set
         local okAdd, errAdd = pcall(PD.OnNameplateAdded, unit)
         if not okAdd and PD.RecordAddonError then pcall(PD.RecordAddonError, "nameplate-added", tostring(errAdd)) end
         if PD.LiveOnPlateAdded then pcall(PD.LiveOnPlateAdded, unit) end   -- v4.4.0: rez poll, revive check
@@ -1503,6 +1674,7 @@ PD.frame:SetScript("OnEvent", function(self, event, ...)
 
     elseif event == "NAME_PLATE_UNIT_REMOVED" then
         local unit = ...
+        if PD.PlateRemove then PD.PlateRemove(unit) end   -- v4.7.0: live plate set
         -- Clear alert throttles when enemy leaves range (allows re-alert if they return)
         -- v4.4.0: secret check BEFORE any truth test of the GUID
         local guid = SafeValue(UnitGUID, unit)
@@ -1576,6 +1748,7 @@ PD.frame:SetScript("OnEvent", function(self, event, ...)
 
                     if isEnemy then
                         PD.RecordEnemy(name, guid, class, level, race)
+                        if PD.NoteKillerCandidate then PD.NoteKillerCandidate("mouseover", guid, name) end
                     else
                         PD.RecordFriendly(name, guid, class, level, race)
                     end
@@ -2260,7 +2433,7 @@ if not PD.PrintPvPStats then
         end
 
         local kills = rec and (rec.weKilled or 0) or 0
-        local deaths = rec and (rec.killedUs or 0) or 0
+        local deaths = rec and ((PD.CountedKilledUs and PD.CountedKilledUs(rec)) or (rec.killedUs or 0)) or 0
 
         local status = "(even)"
         if kills > deaths then

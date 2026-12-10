@@ -22,6 +22,7 @@
 ----------------------------------------------------------------------
 
 local PD = _G.PlayerDetector
+local UnitName = PD.UnitName   -- v4.5.10: name + surname folded into "First Last" (Forever); same return shape
 if not PD then error("PlayerDetector core not loaded before GankTracker.lua!") end
 
 local IsSecretValue = issecretvalue
@@ -43,9 +44,9 @@ local function UsableString(v)
     return Usable(v) and type(v) == "string" and v ~= ""
 end
 
-local function ShortName(name)
+local function ShortName(name)   -- v4.5.10: the full "First Last" without a realm suffix
     if not UsableString(name) then return nil end
-    return string.match(name, "^[^-]+") or name
+    return (PD.SplitName and PD.SplitName(name)) or string.match(name, "^[^-]+") or name
 end
 
 local function Canonical(guid)
@@ -118,7 +119,11 @@ end
 
 local function UnitSnapshot(unit)
     if not UnitExists(unit) or not UnitIsPlayer(unit) then return nil end
-    if not (PD.IsEnemyPlayer and PD.IsEnemyPlayer(unit)) then return nil end
+    if PD.IsEligibleKiller then
+        if not PD.IsEligibleKiller(unit) then return nil end
+    elseif not (PD.IsEnemyPlayer and PD.IsEnemyPlayer(unit)) then
+        return nil
+    end
     local name, realm = UnitName(unit)
     if not UsableString(name) then return nil end
     local guid = UnitGUID(unit)
@@ -152,7 +157,7 @@ local function AddAttacker(enc, snap, at, source)
     if not a and snap.guid == nil then
         -- Merge a name-only sighting into a GUID entry with the same name.
         for _, other in pairs(enc.attackers) do
-            if ShortName(other.name) and string.lower(ShortName(other.name)) == string.lower(ShortName(snap.name)) then
+            if ShortName(other.name) and PD.NamesMatch(other.name, snap.name) then
                 a = other
                 break
             end
@@ -161,6 +166,7 @@ local function AddAttacker(enc, snap, at, source)
     if not a then
         a = { key = snap.key, name = snap.name, sources = {} }
         enc.attackers[snap.key] = a
+        if PD.ReplayNote and enc == G.current then PD.ReplayNote("A", snap.name) end   -- v4.7.0 fight replay
     end
     for _, f in ipairs({ "realm", "guid", "class", "level", "race", "guild" }) do
         if snap[f] ~= nil then a[f] = snap[f] end
@@ -216,9 +222,17 @@ local function ScanAll(source)
     pcall(NoteUnit, "target", "target")
     pcall(NoteUnit, "focus", "focus")
     pcall(NoteUnit, "mouseover", "mouseover")
-    for i = 1, 40 do
-        local unit = "nameplate" .. i
-        if UnitExists(unit) then pcall(NoteUnit, unit, source or "nameplate") end
+    local PS = PD.plates   -- v4.7.0: live plates only
+    if PS then
+        for k = 1, PS.n do
+            local unit = PS.list[k]
+            if UnitExists(unit) then pcall(NoteUnit, unit, source or "nameplate") end
+        end
+    else
+        for i = 1, 40 do
+            local unit = "nameplate" .. i
+            if UnitExists(unit) then pcall(NoteUnit, unit, source or "nameplate") end
+        end
     end
 end
 PD.GankScanAll = ScanAll
@@ -235,6 +249,11 @@ local function CloseEncounter(reason)
     if not enc then return end
     G.current = nil
     if enc.saved then
+        if PD.ReplayEncode and enc.timeline then   -- v4.7.0: the timeline up to "safe" / expiry
+            enc.timeline[#enc.timeline + 1] = { t = GetTime(), k = "S" }
+            local okR, tl = pcall(PD.ReplayEncode, enc)
+            if okR and tl then enc.saved.tl = tl end
+        end
         enc.saved.closedAt = time()
         enc.saved.closeReason = reason
         if PD.OnGankEncounterClosed then
@@ -251,6 +270,7 @@ local function OpenEncounter()
     if G.current then return G.current end
     local enc = NewEncounter()
     G.current = enc
+    if PD.ReplayOpen then pcall(PD.ReplayOpen, enc) end   -- v4.7.0: lead-up events
     C_Timer.After(CHECK_INTERVAL, CheckEncounter)
     return enc
 end
@@ -288,6 +308,12 @@ local function OnHit()
     end
     enc.lastHitAt = now
     enc.hits = enc.hits + 1
+    if PD.ReplayNote then
+        local hp, mx = SafeCall(UnitHealth, "player"), SafeCall(UnitHealthMax, "player")
+        local pct = nil
+        if Usable(hp) and Usable(mx) and type(hp) == "number" and type(mx) == "number" and mx > 0 then pct = math.floor(hp * 100 / mx + 0.5) end
+        PD.ReplayNote("H", nil, pct)
+    end
     lastScan = 0
     ScanAll("nameplate")
 end
@@ -309,13 +335,14 @@ end
 local function SameAttacker(a, name, guid)
     local g = Canonical(guid)
     if g and a.guid then return a.guid == g end
-    return UsableString(name) and UsableString(a.name) and string.lower(ShortName(a.name)) == string.lower(ShortName(name))
+    return UsableString(name) and UsableString(a.name) and PD.NamesMatch(a.name, name)
 end
 
 local function Store(rec)
     local list = EncounterTable()
     if not list then return end
     table.insert(list, 1, rec)   -- v4.4.1 retention policy: persisted history is never capped, pruned or aged out.
+    if PD.history and PD.history.Bump then PD.history.Bump() end
 end
 
 local function SerializeAttackers(enc)
@@ -348,6 +375,7 @@ local function FinalizeOnDeath(entry, killerName, source)
     local deathPos = G.deathPos or PD.GetPlayerMapLocation()
     G.deathAt, G.deathPos = nil, nil
     if not entry then return end          -- NPC / unknown death: nothing to add
+    if entry.kind and entry.kind ~= "pvp" then return end   -- v4.5.7: PvE / duel are not ganks
     local enc = G.current
     if enc and IsExpired(enc) then CloseEncounter("expired"); enc = nil end
     enc = enc or OpenEncounter()
@@ -417,6 +445,10 @@ local function FinalizeOnDeath(entry, killerName, source)
         death.x, death.y = entry.x, entry.y
     end
 
+    if PD.ReplayNote then
+        PD.ReplayNote("D")
+        if UsableString(entry.killer) then PD.ReplayNote("K", entry.killer) end
+    end
     local isNew = enc.saved == nil
     local rec = enc.saved
     if isNew then
@@ -447,6 +479,7 @@ local function FinalizeOnDeath(entry, killerName, source)
     rec.attackers = SerializeAttackers(enc)
     local joined = #rec.attackers - before
     entry.gankEncounterId = rec.id
+    if PD.ReplayEncode then local okR, tl = pcall(PD.ReplayEncode, enc); if okR and tl then rec.tl = tl end end
     entry.subzone = entry.subzone or death.subzone
 
     local others = {}
@@ -482,16 +515,19 @@ local function AttackerMatches(a, name, guid)
     local g = Canonical(guid)
     if g and a.guid then return a.guid == g end
     if not UsableString(name) or not UsableString(a.name) then return false end
-    return string.lower(ShortName(a.name)) == string.lower(ShortName(name))
+    return PD.NamesMatch(a.name, name)
 end
 
 function PD.GetEncountersFor(name, guid)
+    if PD.HistoryEncountersFor then return PD.HistoryEncountersFor(name, guid) end   -- v4.7.0: hot + packed months
     local out = {}
     for _, e in ipairs((PD.db and PD.db.gankEncounters) or {}) do
-        for _, a in ipairs(e.attackers or {}) do
-            if AttackerMatches(a, name, guid) then
-                out[#out + 1] = { encounter = e, attacker = a }
-                break
+        if not e.flagged then
+            for _, a in ipairs(e.attackers or {}) do
+                if AttackerMatches(a, name, guid) then
+                    out[#out + 1] = { encounter = e, attacker = a }
+                    break
+                end
             end
         end
     end
@@ -499,14 +535,17 @@ function PD.GetEncountersFor(name, guid)
 end
 
 function PD.CountEncountersFor(name, guid)
+    if PD.HistoryCountEncountersFor then return PD.HistoryCountEncountersFor(name, guid) end
     return #PD.GetEncountersFor(name, guid)
 end
 
 -- One row per enemy who has been part of a saved gank encounter.
 function PD.GetGankers(filter)
+    if PD.HistoryGankers then return PD.HistoryGankers(filter) end   -- v4.7.0: hot + month summaries
     local byKey, list = {}, {}
     filter = UsableString(filter) and string.lower(filter) or nil
     for _, e in ipairs((PD.db and PD.db.gankEncounters) or {}) do
+        if not e.flagged then
         for _, a in ipairs(e.attackers or {}) do
             local k = a.guid or NameKey(a.name or "?")
             local g = byKey[k]
@@ -526,6 +565,7 @@ function PD.GetGankers(filter)
             if a.initial then g.initial = g.initial + 1 end
             if a.killer then g.kills = g.kills + 1 end
             if (e.time or 0) > g.lastAt then g.lastAt = e.time or 0 end
+        end
         end
     end
     local out = {}
@@ -564,7 +604,7 @@ function PD.MigrateGankEncounters()
         end
         local attackers = { { key = Canonical(guid) or NameKey(killer), name = killer, guid = Canonical(guid), class = class, killer = true, sources = "legacy" } }
         for _, n in ipairs(names or {}) do
-            if UsableString(n) and string.lower(ShortName(n)) ~= string.lower(ShortName(killer)) then
+            if UsableString(n) and not PD.NamesMatch(n, killer) then
                 attackers[#attackers + 1] = { key = NameKey(n), name = n, sources = "legacy" }
             end
         end
