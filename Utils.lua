@@ -1,6 +1,7 @@
 
 
 local PD = _G.PlayerDetector
+local UnitName = PD.UnitName   -- v4.5.10: name + surname folded into "First Last" (Forever); same return shape
 if not PD then error("PlayerDetector core not loaded before Utils.lua!") end
 
 local IsSecretValue = issecretvalue
@@ -166,6 +167,7 @@ end
 function PD.NormalizePlayerName(name)
     if not name then return nil end
     local s = tostring(name):gsub("^%s+", ""):gsub("%s+$", "")
+    if PD.CleanName then s = PD.CleanName(s) or "" end   -- v4.5.10: quotes dropped, spaces collapsed
     if s == "" then return nil end
     return s
 end
@@ -173,7 +175,7 @@ end
 function PD.GetPlayerNameAliases(name)
     local n = PD.NormalizePlayerName(name)
     if not n then return nil end
-    local short = n:match("^[^-]+") or n
+    local short = (PD.SplitName and PD.SplitName(n)) or n:match("^[^-]+") or n   -- v4.5.10: full name, no realm suffix
     local aliases = {
         n,
         short,
@@ -195,14 +197,17 @@ end
 
 -- v4.4.1: the direct hit (the hot path, e.g. KOS lookups per plate) allocates nothing; the alias
 -- set is only built when the direct lookups miss.
+local function IsEnemyRecord(rec)
+    return type(rec) == "table" and rec.isEnemy == true
+end
 function PD.FindSeenEnemyByName(name)
     if name == nil or (issecretvalue and issecretvalue(name)) then return nil, nil end
     local direct = PD.recentEnemies and PD.recentEnemies[name]
-    if direct then
+    if IsEnemyRecord(direct) then
         return direct, direct.guid
     end
     local g = PD.guidByName and PD.guidByName[name]
-    if g and PD.playersByGUID and PD.playersByGUID[g] then
+    if g and PD.playersByGUID and IsEnemyRecord(PD.playersByGUID[g]) then
         return PD.playersByGUID[g], g
     end
 
@@ -224,20 +229,20 @@ function PD.FindSeenEnemyByName(name)
         for enemyName, enemy in pairs(PD.recentEnemies) do
             local n = enemyName and tostring(enemyName)
             local short = n and (n:match("^[^-]+") or n) or nil
-            if (n and aliasSet[n]) or (short and aliasSet[short])
-                or (n and aliasSet[string.lower(n)]) or (short and aliasSet[string.lower(short)]) then
+            if IsEnemyRecord(enemy) and ((n and aliasSet[n]) or (short and aliasSet[short])
+                or (n and aliasSet[string.lower(n)]) or (short and aliasSet[string.lower(short)])) then
                 return enemy, enemy.guid
             end
         end
     end
 
-    -- Fallback: match against playersByGUID names.
+    -- Fallback: match against playersByGUID names (enemies only: this table also holds friendlies).
     if PD.playersByGUID then
         for guid, enemy in pairs(PD.playersByGUID) do
             local n = enemy and enemy.name
             local short = n and (n:match("^[^-]+") or n) or nil
-            if (n and aliasSet[n]) or (short and aliasSet[short])
-                or (n and aliasSet[string.lower(n)]) or (short and aliasSet[string.lower(short)]) then
+            if IsEnemyRecord(enemy) and ((n and aliasSet[n]) or (short and aliasSet[short])
+                or (n and aliasSet[string.lower(n)]) or (short and aliasSet[string.lower(short)])) then
                 return enemy, guid
             end
         end
@@ -452,6 +457,10 @@ local function BuildToxicLookupNames(name)
             names[a] = true
         end
     end
+    -- v4.5.10: entries saved by 4.5.9 and older hold the first name only
+    local base = PD.SplitName and PD.SplitName(name)
+    local first = base and string.match(base, "^(%S+)%s+%S")
+    if first then names[first] = true; names[string.lower(first)] = true end
     return names
 end
 
@@ -580,6 +589,8 @@ function PD.IsEnemyPlayer(unit)
 
     -- Never consider ourselves an enemy
     if SafeBool(UnitIsUnit, unit, "player") then return false end
+    -- v4.5.7: party / raid members are never enemies (cross-faction groups included)
+    if PD.IsGroupMember and PD.IsGroupMember(unit) then return false end
 
     local playerFaction = SafeValue(UnitFactionGroup, "player")
     local unitFaction = SafeValue(UnitFactionGroup, unit)
@@ -608,6 +619,7 @@ function PD.IsFriendlyPlayer(unit)
 
     -- Skip ourselves
     if SafeBool(UnitIsUnit, unit, "player") then return false end
+    if PD.IsGroupMember and PD.IsGroupMember(unit) then return true end
 
     local playerFaction = SafeValue(UnitFactionGroup, "player")
     local unitFaction = SafeValue(UnitFactionGroup, unit)
@@ -622,6 +634,251 @@ function PD.IsFriendlyPlayer(unit)
 
     return not (SafeBool(UnitIsEnemy, unit, "player") or false)
 end
+
+----------------------------------------------------------------------
+-- v4.5.7: who may be recorded as having killed us
+-- A killer must be an enemy player: a real player, hostile, not us, not a
+-- party/raid member, not a same-faction player outside FFA (duels are not
+-- ganks). Unknown (secret) hostility is never eligible.
+----------------------------------------------------------------------
+PD.groupMembers = PD.groupMembers or { byGuid = {}, byName = {} }
+local GROUP_UNITS = {}
+for i = 1, 4 do GROUP_UNITS[#GROUP_UNITS + 1] = "party" .. i end
+for i = 1, 40 do GROUP_UNITS[#GROUP_UNITS + 1] = "raid" .. i end
+local NAMEPLATE_UNITS = {}
+for i = 1, 40 do NAMEPLATE_UNITS[#NAMEPLATE_UNITS + 1] = "nameplate" .. i end
+
+local function CanonicalGuid(guid)
+    if type(guid) ~= "string" or guid == "" then return nil end
+    if IsSecretValue and IsSecretValue(guid) then return nil end
+    if PD.GetCanonicalPlayerGUID then
+        return PD.GetCanonicalPlayerGUID(guid)
+    end
+    return string.upper(guid)
+end
+
+function PD.RefreshGroupRoster()
+    local byGuid, byName = {}, {}
+    local function note(unit)
+        if not SafeBool(UnitExists, unit) then return end
+        local g = SafeValue(UnitGUID, unit)
+        local key = CanonicalGuid(g)
+        if key then byGuid[key] = unit end
+        local n = SafeValue(UnitName, unit)
+        if type(n) == "string" and n ~= "" then
+            local short = string.match(n, "^[^-]+") or n
+            byName[string.lower(n)] = unit
+            byName[string.lower(short)] = unit
+        end
+    end
+    note("player")
+    for i = 1, #GROUP_UNITS do note(GROUP_UNITS[i]) end
+    PD.groupMembers.byGuid = byGuid
+    PD.groupMembers.byName = byName
+    PD.groupMembers.at = GetTime and GetTime() or 0
+end
+
+-- unit, guid and/or name. Secret / missing answers do not count as "in the group".
+function PD.IsGroupMember(unit, guid, name)
+    if type(unit) == "string" then
+        if SafeBool(UnitInParty, unit) == true then return true end
+        if UnitInRaid and SafeValue(UnitInRaid, unit) ~= nil then
+            -- UnitInRaid returns a raid index (number) or nil; a number means in the raid
+            local idx = SafeValue(UnitInRaid, unit)
+            if type(idx) == "number" or idx == true then return true end
+        end
+        -- Compare against roster tokens without building a table
+        if SafeBool(UnitExists, unit) then
+            for i = 1, #GROUP_UNITS do
+                if SafeBool(UnitIsUnit, unit, GROUP_UNITS[i]) == true then return true end
+            end
+        end
+    end
+    local key = CanonicalGuid(guid)
+    if key then
+        if IsGUIDInGroup and SafeBool(IsGUIDInGroup, guid) == true then return true end
+        local gm = PD.groupMembers
+        if gm and gm.byGuid and gm.byGuid[key] then return true end
+        if PD.playerGUID and key == CanonicalGuid(PD.playerGUID) then return true end
+    end
+    -- Name lookup only when we have no GUID (the GUID roster is authoritative).
+    -- string.lower / string.match allocate, so this is not on the RecordEnemy path.
+    if (not key) and type(name) == "string" and name ~= "" and not (IsSecretValue and IsSecretValue(name)) then
+        local gm = PD.groupMembers
+        if gm and gm.byName then
+            local short = string.match(name, "^[^-]+") or name
+            if gm.byName[string.lower(name)] or gm.byName[string.lower(short)] then return true end
+        end
+    end
+    return false
+end
+
+function PD.FindUnitTokenForGUID(guid)
+    local key = CanonicalGuid(guid)
+    if not key then return nil end
+    local function same(unit)
+        if SafeBool(UnitExists, unit) ~= true then return false end
+        local g = CanonicalGuid(SafeValue(UnitGUID, unit))
+        return g == key
+    end
+    if same("target") then return "target" end
+    if same("focus") then return "focus" end
+    if same("mouseover") then return "mouseover" end
+    for i = 1, #GROUP_UNITS do
+        if same(GROUP_UNITS[i]) then return GROUP_UNITS[i] end
+    end
+    local plates = PD.PLATE_TOKENS or NAMEPLATE_UNITS
+    for i = 1, #plates do if same(plates[i]) then return plates[i] end end
+    return nil
+end
+
+-- reason is a short tag for tests / debug (never shown as a player-facing error).
+-- snap is the flags to store on a candidate at sighting time (no new tables on the
+-- ineligible path except the returned false).
+function PD.IsEligibleKiller(unit, guid, name)
+    local key = CanonicalGuid(guid)
+    if (not key) and type(unit) == "string" then
+        key = CanonicalGuid(SafeValue(UnitGUID, unit))
+    end
+    if (not name or name == "") and type(unit) == "string" then
+        name = SafeValue(UnitName, unit)
+    end
+
+    -- GUID kind: only a Player- GUID can be a killer. Pet / Creature / Vehicle never.
+    if key then
+        -- key is already canonical (upper-case); do not string.upper again
+        if string.find(key, "^PET%-") or string.find(key, "^CREATURE%-") or string.find(key, "^VEHICLE%-") then
+            return false, "npc-guid"
+        end
+        if not string.find(key, "^PLAYER%-") then
+            return false, "not-player-guid"
+        end
+    end
+
+    -- Us
+    if key and PD.playerGUID and key == CanonicalGuid(PD.playerGUID) then
+        return false, "self"
+    end
+    if type(unit) == "string" and SafeBool(UnitIsUnit, unit, "player") == true then
+        return false, "self"
+    end
+
+    -- Party / raid (live unit, GUID in the roster, or name in the roster)
+    if PD.IsGroupMember(unit, key or guid, name) then
+        return false, "group"
+    end
+
+    -- Known friendly (recorded earlier, including same-faction scans)
+    if key and PD.playersByGUID and PD.playersByGUID[key] and PD.playersByGUID[key].isEnemy == false then
+        return false, "known-friendly"
+    end
+    if type(name) == "string" and PD.friendlyPlayers and PD.friendlyPlayers[name] then
+        return false, "known-friendly"
+    end
+
+    -- Callers that only have a GUID (Death Recap) should pass
+    -- PD.FindUnitTokenForGUID(guid) as unit so a duel opponent still on
+    -- target is classified correctly. This function does not search plates
+    -- itself: RecordEnemy / NoteKillerCandidate run on the hot path.
+    local exists = type(unit) == "string" and SafeBool(UnitExists, unit) == true
+    if exists then
+        if SafeBool(UnitIsPlayer, unit) ~= true then
+            return false, "not-player"
+        end
+        if SafeBool(UnitIsFriend, "player", unit) == true then
+            return false, "friend"
+        end
+        local canAttack = SafeBool(UnitCanAttack, "player", unit)
+        local isEnemy = SafeBool(UnitIsEnemy, "player", unit)
+        -- v4.5.7: a secret or missing hostility answer is not eligible, even
+        -- when we know the factions differ. We only accept a definite hostile.
+        if canAttack ~= true and isEnemy ~= true then
+            return false, "hostility-unknown"
+        end
+        local pf, uf = SafeValue(UnitFactionGroup, "player"), SafeValue(UnitFactionGroup, unit)
+        local ffa = SafeBool(UnitIsPVPFreeForAll, "player") == true or SafeBool(UnitIsPVPFreeForAll, unit) == true
+        if pf and uf and pf == uf and not ffa then
+            -- Same faction and we can attack them: a duel, not a gank.
+            if canAttack == true or isEnemy == true then
+                return false, "duel"
+            end
+            return false, "same-faction"
+        end
+        return true, "ok"
+    end
+
+    -- No living unit (the nameplate is often gone at death): use stored flags.
+    if key and PD.playersByGUID and PD.playersByGUID[key] then
+        local rec = PD.playersByGUID[key]
+        if rec.isEnemy == false then return false, "known-friendly" end
+        if rec.eligibleKiller == false then return false, rec.eligibleReason or "stored-ineligible" end
+        if rec.eligibleKiller == true then return true, "stored" end
+        if rec.isEnemy == true then return true, "stored-enemy" end
+    end
+    if key and PD.killerCandidates and PD.killerCandidates[key] then
+        local c = PD.killerCandidates[key]
+        if c.eligible == false then return false, c.reason or "stored-ineligible" end
+        if c.eligible == true then return true, "stored-candidate" end
+    end
+
+    -- Never seen this Player- GUID: eligible only when it is not us, not in
+    -- the group and not a known friendly (a stealth ganker we never plated).
+    if key then
+        return true, "unseen-player"
+    end
+    return false, "unknown"
+end
+
+-- Stamp the flags we will need when the unit is gone. No extra tables per
+-- ineligible call: we write onto the existing player record when we have one,
+-- and reuse a slot in the candidate ring otherwise.
+PD.killerCandidates = PD.killerCandidates or {}
+function PD.NoteKillerCandidate(unit, guid, name)
+    local ok, reason = PD.IsEligibleKiller(unit, guid, name)
+    local key = CanonicalGuid(guid)
+    if (not key) and type(unit) == "string" then key = CanonicalGuid(SafeValue(UnitGUID, unit)) end
+    if not key then return ok, reason end
+    local rec = PD.playersByGUID and PD.playersByGUID[key]
+    if rec then
+        rec.eligibleKiller = ok and true or false
+        rec.eligibleReason = reason
+        rec.faction = rec.faction or (unit and SafeValue(UnitFactionGroup, unit))
+        rec.hostilityAt = (time and time()) or rec.hostilityAt or 0
+        -- Do not also keep a killerCandidates row: that map would grow with
+        -- every new enemy (the 2-hour session) and is redundant when we have rec.
+        return ok, reason
+    end
+    -- Unrecorded GUID (e.g. a recap-only sighting): reuse one of 32 slots.
+    local c = PD.killerCandidates[key]
+    if not c then
+        local list = PD.killerCandidateList
+        if not list then list = {}; PD.killerCandidateList = list end
+        if #list >= 32 then
+            c = list[1]
+            for i = 1, 31 do list[i] = list[i + 1] end
+            list[32] = c
+            if c.guid and c.guid ~= key then PD.killerCandidates[c.guid] = nil end
+            c.guid, c.name, c.eligible, c.reason, c.faction, c.at = key, nil, nil, nil, nil, nil
+        else
+            c = { guid = key }
+            list[#list + 1] = c
+        end
+        PD.killerCandidates[key] = c
+    end
+    c.name = (type(name) == "string" and name) or c.name
+    c.eligible, c.reason, c.at = ok and true or false, reason, time and time() or 0
+    c.faction = (unit and SafeValue(UnitFactionGroup, unit)) or c.faction
+    return ok, reason
+end
+
+function PD.CountedKilledUs(rec)
+    if type(rec) ~= "table" then return 0 end
+    local n = tonumber(rec.killedUs) or 0
+    local flagged = tonumber(rec.killedUsFlagged) or 0
+    if flagged > n then return 0 end
+    return n - flagged
+end
+
 
 ----------------------------------------------------------------------
 -- Record enemy player with all available info
@@ -854,6 +1111,8 @@ function PD.RecordEnemy(name, guid, class, level, race, realm)
 
     -- Legacy compatibility - maintain name-based index
     PD.recentEnemies[name] = PD.playersByGUID[guid]
+    -- v4.5.7: hostility at sighting time (the unit may be gone when we die)
+    if PD.NoteKillerCandidate then PD.NoteKillerCandidate(nil, guid, name) end
 end
 
 ----------------------------------------------------------------------

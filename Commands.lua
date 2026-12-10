@@ -4,6 +4,7 @@
 ----------------------------------------------------------------------
 
 local PD = _G.PlayerDetector
+local UnitName = PD.UnitName   -- v4.5.10: name + surname folded into "First Last" (Forever); same return shape
 
 local SOUND_GROUP_LABELS = {
     detected = "enemy player detected",
@@ -127,7 +128,7 @@ SlashCmdList["PLAYERDETECTOR"] = function(msg)
             -- Show PvP record if exists
             local rec = PD.GetPvPRecordByGuidOrName and PD.GetPvPRecordByGuidOrName(data.guid, name)
             if rec then
-                info = info .. " (K:" .. rec.weKilled .. " D:" .. rec.killedUs .. ")"
+                info = info .. " (K:" .. rec.weKilled .. " D:" .. ((PD.CountedKilledUs and PD.CountedKilledUs(rec)) or rec.killedUs) .. ")"
             end
 
             PD.Print("  " .. info)
@@ -196,13 +197,26 @@ SlashCmdList["PLAYERDETECTOR"] = function(msg)
         PD.Print("Recent deaths:")
         for i = 1, math.min(10, #PD.db.deathLog) do
             local death = PD.db.deathLog[i]
-            local how = (death.attribution == "probable") and " (probable)" or ""
-            PD.Print("  " .. (death.killer or "Unknown") .. how .. " - " .. date("%H:%M:%S", death.time))
+            local how = ""
+            if death.kind == "pve" then how = " (PvE" .. (death.npcName and (": " .. death.npcName) or "") .. ")"
+            elseif death.kind == "duel" then how = " (duel)"
+            elseif death.flagged then how = " (flagged, not counted as a gank)"
+            elseif death.attribution == "probable" then how = " (probable)"
+            end
+            PD.Print("  " .. (death.killer or death.npcName or "Unknown") .. how .. " - " .. date("%H:%M:%S", death.time))
         end
 
     elseif cmd == "attribution" then
-        if PD.PrintAttributionStatus then
+        local subcmd = args[2]
+        if subcmd == "review" and PD.ReviewFlaggedKillers then
+            PD.ReviewFlaggedKillers()
+        elseif subcmd == "unflag" and args[3] and PD.UnflagKiller then
+            PD.UnflagKiller(PD.SlashRest(msg, 2))   -- v4.5.10: the whole "First Last"
+        elseif subcmd == "flag" and args[3] and PD.FlagKiller then
+            PD.FlagKiller(PD.SlashRest(msg, 2))
+        elseif PD.PrintAttributionStatus then
             PD.PrintAttributionStatus()
+            PD.Print("  /pd attribution review | flag <name> | unflag <name>")
         else
             PD.Print("Attribution module not loaded")
         end
@@ -210,15 +224,13 @@ SlashCmdList["PLAYERDETECTOR"] = function(msg)
     elseif cmd == "toxic" then
         local sub = args[2]
         if sub == "add" then
-            local rawName = args[3]
+            -- v4.5.10: "First Last" is one name; a reason follows ' - ' or '|'; quotes optional
+            local rawName, _, reason = PD.ParseNameAndReason(PD.SlashRest(msg, 2))
             if not rawName or rawName == "" then
-                PD.Print("Usage: /pd toxic add <playername> [reason]")
+                PD.Print("Usage: /pd toxic add <First Last> [- reason]")
                 return
             end
-            local reason = nil
-            if #args > 3 then
-                reason = table.concat(args, " ", 4)
-            end
+            if reason == "" then reason = nil end
             local ok, payload = false, "Special alert system unavailable"
             if PD.AddToxicPlayer then
                 ok, payload = PD.AddToxicPlayer(rawName, reason)
@@ -232,9 +244,9 @@ SlashCmdList["PLAYERDETECTOR"] = function(msg)
             end
 
         elseif sub == "remove" or sub == "rm" then
-            local rawName = args[3]
+            local rawName = PD.CleanName(PD.SlashRest(msg, 2))
             if not rawName or rawName == "" then
-                PD.Print("Usage: /pd toxic remove <playername>")
+                PD.Print("Usage: /pd toxic remove <First Last>")
                 return
             end
             local ok, removedName = false, nil
@@ -476,24 +488,26 @@ SlashCmdList["PLAYERDETECTOR"] = function(msg)
                 PD.Print("Usage: /pd sound set <group> <builtin|pack>")
                 return
             end
-            local ok, canonical = PD.SetSoundThemeOverride and PD.SetSoundThemeOverride(groupName, themeName)
+            local ok, canonical   -- v4.5.8: "x and f()" kept only the first return (canonical was always nil)
+            if PD.SetSoundThemeOverride then ok, canonical = PD.SetSoundThemeOverride(groupName, themeName) end
             if not ok then
                 PD.Print("Unknown group or theme. Use /pd sound list")
                 return
             end
-            PD.Print(string.format("Alert group %s now uses %s", canonical, themeName))
+            PD.Print(string.format("Alert group %s now uses %s", tostring(canonical or groupName), tostring(themeName)))
         elseif arg1 == "clear" then
             local groupName = arg2
             if not groupName then
                 PD.Print("Usage: /pd sound clear <group>")
                 return
             end
-            local ok, canonical = PD.ClearSoundThemeOverride and PD.ClearSoundThemeOverride(groupName)
+            local ok, canonical
+            if PD.ClearSoundThemeOverride then ok, canonical = PD.ClearSoundThemeOverride(groupName) end
             if not ok then
                 PD.Print("Unknown sound group. Use /pd sound list")
                 return
             end
-            PD.Print(string.format("Alert group %s reset to the default sound", canonical))
+            PD.Print(string.format("Alert group %s reset to the default sound", tostring(canonical or groupName)))
         else
             local themeName = arg1
             if not (PD.IsValidSoundTheme and PD.IsValidSoundTheme(themeName)) then
@@ -529,7 +543,7 @@ SlashCmdList["PLAYERDETECTOR"] = function(msg)
         PD.Print("Tracked enemies: " .. enemyCount)
 
     elseif cmd == "info" then
-        local targetName = args[2]
+        local targetName = PD.CleanName(PD.SlashRest(msg, 1))   -- v4.5.10: "First Last"
         if not targetName and UnitExists("target") and UnitIsPlayer("target") then
             targetName = UnitName("target")
         end
@@ -585,7 +599,7 @@ SlashCmdList["PLAYERDETECTOR"] = function(msg)
         end
 
         if pvp then
-            PD.Print("PvP Record: " .. pvp.weKilled .. " kills / " .. pvp.killedUs .. " deaths")
+            PD.Print("PvP Record: " .. pvp.weKilled .. " kills / " .. ((PD.CountedKilledUs and PD.CountedKilledUs(pvp)) or pvp.killedUs) .. " deaths")
 
             if pvp.reasons and #pvp.reasons > 0 then
                 PD.Print("Recent encounters:")
@@ -776,7 +790,7 @@ SlashCmdList["PLAYERDETECTOR"] = function(msg)
                             local t = entry.time and date("%H:%M:%S", entry.time) or "?"
                             local zone = entry.zone or "?"
                             local xy = string.format("(%.1f, %.1f)", entry.x, entry.y)
-                            local info = string.format("  %s - %s %s - %s kills, %s deaths", t, zone, xy, rec.weKilled or 0, rec.killedUs or 0)
+                            local info = string.format("  %s - %s %s - %s kills, %s deaths", t, zone, xy, rec.weKilled or 0, (PD.CountedKilledUs and PD.CountedKilledUs(rec)) or (rec.killedUs or 0))
                             PD.Print(info)
                             local mapID = C_Map and C_Map.GetBestMapForUnit and C_Map.GetBestMapForUnit("player")
                             if mapID and NS and NS.AddPvPKillMarker then
@@ -832,10 +846,13 @@ SlashCmdList["PLAYERDETECTOR"] = function(msg)
             return
         end
     elseif cmd == "alert" and args[2] then
-        local target = args[2]:gsub("^%l", string.upper)
+        local alertRest = PD.SlashRest(msg, 1)
+        local alertOff = alertRest:lower():match("%s+off$") ~= nil
+        local target = PD.CleanName(alertOff and alertRest:gsub("%s+[Oo][Ff][Ff]$", "") or alertRest) or args[2]
+        target = PD.TidyName(target):gsub("^%l", string.upper)
         PD.db.settings = PD.db.settings or {}
         PD.db.settings.customAlerts = PD.db.settings.customAlerts or {}
-        if args[3] == "off" then
+        if alertOff then
             PD.db.settings.customAlerts[target] = nil
             PD.Print("Custom alert for " .. target .. " removed.")
         else
@@ -1005,6 +1022,7 @@ SlashCmdList["PLAYERDETECTOR"] = function(msg)
         PD.Print("|cffFFFF00PvP & Tracking:|r")
         PD.Print("  /pd deaths           - Show recent deaths")
         PD.Print("  /pd attribution      - Show how kills/deaths are being attributed")
+        PD.Print("  /pd attribution review | flag <name> | unflag <name>")
         PD.Print("  /pd pvp              - PvP module controls")
         PD.Print("  /pd toxic            - Show toxic players")
         PD.Print("  /pd toxic clear      - Clear toxic player list")
@@ -1024,7 +1042,7 @@ SlashCmdList["PLAYERDETECTOR"] = function(msg)
         PD.Print("  /pd pvpflag on|off   - Enemy territory requires PvP flag for box")
         PD.Print("  /pd alert <name>     - Add custom alert")
         PD.Print("|cffFFFF00Performance:|r")
-        PD.Print("  /pd perf             - Show performance stats")
+        PD.Print("  /pd perf             - Job times, addon memory, polling pace, live plates (v4.7.0)")
         PD.Print("  /pd perfmode         - Toggle performance mode")
         PD.Print("  /pd memory           - Show memory usage")
         PD.Print("  /pd users [seconds]  - Show addon users seen recently")

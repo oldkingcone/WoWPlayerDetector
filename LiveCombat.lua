@@ -227,6 +227,10 @@ local function SampleUnit(unit)
     u.class = UnitClassFile(unit) or u.class
     u.name = (PD.SafeUnitName and PD.SafeUnitName(unit)) or u.name
     u.key = PD.LiveCardKey(unit)
+    if x and u.key and PD.cardStack then   -- v4.6.0: last plate position on the card (radar points there on hover)
+        local c = PD.cardStack.cards[u.key]
+        if c then c.lastPx, c.lastPy = x, y end
+    end
     return u
 end
 
@@ -238,6 +242,7 @@ function PD.LiveFastBox(unit)
     local box = PD.boxByUnit and PD.boxByUnit[unit]
     if Shown(box) and box._unit == unit then return true end
     if not (PD.ShouldHighlightEnemyUnit and PD.ShouldHighlightEnemyUnit(unit)) then return false end
+    if PD.BoxShouldShow and not PD.BoxShouldShow(unit) then return false end   -- v4.7.2
     local ok, np = pcall(C_NamePlate.GetNamePlateForUnit, unit)
     if not ok or not np then return false end
     L.stats.fastBoxes = L.stats.fastBoxes + 1
@@ -250,6 +255,7 @@ function PD.LiveEnsureBox(unit)
     local box = PD.boxByUnit and PD.boxByUnit[unit]
     if Shown(box) and box._unit == unit then return true end
     if not (PD.ShouldHighlightEnemyUnit and PD.ShouldHighlightEnemyUnit(unit)) then return false end
+    if PD.BoxShouldShow and not PD.BoxShouldShow(unit) then return false end   -- v4.7.2
     local ok, np = pcall(C_NamePlate.GetNamePlateForUnit, unit)
     if not ok or not np then return false end
     return PD.ShowPlainBox(unit, np, "fallback after full box failed") and true or false
@@ -284,6 +290,8 @@ end
 
 function PD.LiveReevaluate(unit, why)
     if not SB(UnitExists, unit) then return end
+    -- A hidden box in focus-target mode is intentional, not a miss to heal.
+    if PD.BoxShouldShow and not PD.BoxShouldShow(unit) then return end
     local box = PD.boxByUnit and PD.boxByUnit[unit]
     if Shown(box) and box._unit == unit then return end
     if PD.boxDebug then Note(unit, "re-evaluate (" .. tostring(why) .. ")") end
@@ -583,6 +591,9 @@ local function StealthEvidence(unit, spell, id, canon, how)
     end
     if not slot then slot = stealthSlots[stealthNext]; stealthNext = stealthNext % 8 + 1 end
     slot.unit, slot.guid, slot.spell, slot.spellID, slot.at = unit, g, spell, id, now
+    if PD.StealthRadarNote then   -- v4.7.0: stealther bearing on the radar (own setting)
+        pcall(PD.StealthRadarNote, unit, PD.SafeUnitName and PD.SafeUnitName(unit), class, spell, how)
+    end
     if Setting("stealthNearbyAlert") == false then return false end
     if CheckInteractDistance and not (InCombatLockdown and InCombatLockdown()) then
         if SB(CheckInteractDistance, unit, 4) == false then return false end   -- not within 28 yd
@@ -872,14 +883,25 @@ local function ResyncPlate(unit)
     if not IsHostilePlayer(unit) then return end
     RS.enemies = RS.enemies + 1
     local box = PD.boxByUnit and PD.boxByUnit[unit]
-    if not (Shown(box) and box._unit == unit) then
-        if PD.ShouldHighlightEnemyUnit and PD.ShouldHighlightEnemyUnit(unit) then
+    local shown = Shown(box) and box._unit == unit
+    -- v4.7.2: a shown box that is no longer allowed (target-only mode) must go away now
+    local allowBox = not (PD.BoxShouldShow and not PD.BoxShouldShow(unit))
+    if shown and not allowBox then
+        if PD.HideBoxKeepCard then pcall(PD.HideBoxKeepCard, unit) end
+        shown = false
+    end
+    if not shown then
+        if allowBox and PD.ShouldHighlightEnemyUnit and PD.ShouldHighlightEnemyUnit(unit) then
             Note(unit, "resync (" .. tostring(RS.reason) .. "): box missing -> drawn again")
             PD.LiveFastBox(unit)
             pcall(PD.ShowHighlight, unit)
             PD.LiveEnsureBox(unit)
             local nb = PD.boxByUnit and PD.boxByUnit[unit]
             if Shown(nb) then RS.healed = RS.healed + 1 end
+        elseif not allowBox then
+            -- keep the card; do not treat this as a missing box
+            local key = (box and box._cardKey) or (PD.LiveCardKey and PD.LiveCardKey(unit))
+            if key and PD.CardStackTouch then PD.CardStackTouch(key) end
         end
     else
         if PD.ApplyBoxEmphasisForUnit then PD.ApplyBoxEmphasisForUnit(unit) end
@@ -946,6 +968,7 @@ function PD.FullResync(reason)
     for i = 1, 40 do
         local unit = PLATE[i]
         if resyncSeen[unit] == resyncGen then set[unit] = true else set[unit] = nil end
+        if PD.PlateHeal then PD.PlateHeal(unit, resyncSeen[unit] == resyncGen) end   -- v4.7.0: heal the live plate set
     end
     -- orphans: boxes whose plate token is gone
     for unit in pairs(PD.boxByUnit or NO_ENTRIES) do
@@ -1080,6 +1103,7 @@ function PD.LiveOnPlateRemoved(unit)
     local key = (box and box._cardKey) or u.key
     local dead = SB(UnitIsDeadOrGhost, unit)
     if dead == true then MarkUnitDead(unit, "plate removed dead") end
+    if dead == true and PD.GankSpotOnAllyDeath and not hadBox then pcall(PD.GankSpotOnAllyDeath, unit, name) end   -- v4.7.0: friendly plate died
     -- v4.5.5: a plate going away is never evidence by itself. It only places the
     -- ghost box for a stealth cast / aura of this unit seen within CONFIRM_WINDOW.
     local ev
@@ -1195,7 +1219,7 @@ function PD.LiveOnRevive(how)
                 local n = DisplayName(u)
                 local rec = PD.GetPvPRecordByGuidOrName and PD.GetPvPRecordByGuidOrName(
                     PD.SafeUnitGUID and PD.SafeUnitGUID(u), PD.SafeUnitName and PD.SafeUnitName(u))
-                local ganker = rec and (rec.killedUs or 0) > 0
+                local ganker = rec and ((PD.CountedKilledUs and PD.CountedKilledUs(rec)) or (rec.killedUs or 0)) > 0
                 if ganker then gankers = gankers + 1 end
                 names[#names + 1] = ClassColored(n, UnitClassFile(u)) .. (ganker and "|cffff4040*|r" or "")
             end
@@ -1236,6 +1260,7 @@ local function OnAllyHealth(unit)
         L.allyDead[unit] = true
         local name = (PD.SafeUnitName and PD.SafeUnitName(unit)) or unit
         local attackers = L.allyTargets and L.allyTargets[unit]
+        if PD.GankSpotOnAllyDeath then pcall(PD.GankSpotOnAllyDeath, unit, name, attackers) end   -- v4.7.0
         if Setting("allyAlerts") ~= false then
             PD.ChatImportant(PD.ColorText("Ally died:", 1, 0.3, 0.3) .. " " .. name
                 .. (attackers and #attackers > 0 and (" (attacked by " .. tostring(attackers[1].enemyName) .. ")") or ""))
@@ -1330,8 +1355,8 @@ local function Handle(event, a1, a2, a3)
         if Usable(a2) and type(a2) == "string" and a2:find("^Player") then
             local name
             if GetPlayerInfoByGUID then
-                local okI, _, _, _, _, _, n = pcall(GetPlayerInfoByGUID, a2)
-                if okI and Usable(n) then name = n end
+                local okI, _, _, _, _, _, n, nSecond = pcall(GetPlayerInfoByGUID, a2)
+                if okI and Usable(n) then name = (PD.JoinName and (PD.JoinName(n, nSecond))) or n end   -- v4.5.10: "First Last"
             end
             PD.LiveMarkDead(a2, name, "party kill")
         end
@@ -1371,7 +1396,7 @@ function PD.LiveSafetyTick()
         if not down then return PD.DRIVER_SLEEP end
         return
     end
-    local any = (L.lastEnemyCount or 0) > 0
+    local any = (L.lastEnemyCount or 0) > 0 or (PD.plates and PD.plates.n > 0)
     if not any then
         for i = 1, 40 do
             if SB(UnitExists, PLATE[i]) then any = true break end
@@ -1419,6 +1444,11 @@ PD.RegisterCommand("live", function()
         SSTATS.pet, SSTATS.other, SSTATS.petSpell, SSTATS.rejected or 0, SSTATS.debounced or 0))
     local off = PD.AnchorGuardSummary and PD.AnchorGuardSummary()
     PD.Reply("  refused anchors (switched off for this session): " .. (off or "none"))
+    local r = PD.db and PD.db.attributionFriendlyFlagReport
+    PD.Reply(string.format("  deaths: PvE %d, duel %d; flagged friendly-killer deaths %d (not counted as ganks)",
+        (PD.attribution and PD.attribution.pveDeaths) or 0,
+        (PD.attribution and PD.attribution.duelDeaths) or 0,
+        r and (r.deaths or 0) or 0))
 end, { "  /pd live             - Live-tracking counters (resync, retries, rez, revives)" })
 
 -- v4.3.7: load marker (last line; missing in /pd selftest = this file stopped with an error)

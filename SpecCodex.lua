@@ -1056,7 +1056,7 @@ function PD.GetThreatScore(enemyClass, enemySpec, enemyName, enemyLevel)
     local record = PD.GetPvPRecordByGuidOrName and PD.GetPvPRecordByGuidOrName(guid, enemyName)
     if record then
         local weKilled = record.weKilled or 0
-        local theyKilled = record.killedUs or 0
+        local theyKilled = (PD.CountedKilledUs and PD.CountedKilledUs(record)) or (record.killedUs or 0)
         -- Only adjust if we have meaningful data (at least 3 encounters)
         if (weKilled + theyKilled) >= 3 then
             if weKilled > theyKilled then

@@ -28,14 +28,30 @@
 -- only while a card is hovered or the target card is shown, without garbage.
 --
 -- Nothing here is protected: no TargetUnit, no secure templates, no
--- attributes. Cards are hover-only; clicks pass through. Click-to-target was
--- deliberately not built (see CHANGES.md 4.3.3): a secure macro button per
--- card cannot be retargeted, moved, shown or hidden during combat, while the
--- stack re-sorts constantly, so in combat a click would target whoever used
--- to be in that slot.
+-- attributes. Click-to-target lives in CardClick.lua (v4.6.0): a pool of
+-- client secure buttons over the card slots, bound out of combat.
+--
+-- v4.6.0 hover marker: an arrow over the hovered enemy.
+--   1. The card is resolved to its nameplate: by GUID (our box, then the
+--      plate list), or for an identity-hidden card ("unit:nameplateN") by its
+--      plate token (4.5.10 only matched GUIDs, so those cards always said
+--      "not in view" while the enemy stood on screen).
+--   2. Screen coordinates (plate, else box) are READ on the shared driver
+--      and the arrow / outline / tether are placed relative to UIParent with
+--      PD.GuardedAnchor (never anchored to a plate or box).
+--   3. When the client hides those coordinates (GetLeft/GetTop/GetCenter are
+--      SecretWhenAnchoringSecret; boxes are anchored to nameplates), 4.5.10
+--      silently drew nothing. Now the arrow falls back to a texture OWNED by
+--      the enemy's box (the box's own region, like its borders: nothing
+--      depends on a nameplate-anchored frame from outside), and with no box
+--      the card says "on screen - position hidden by the client" and the
+--      radar locator points at them.
+--   4. No plate: "not in view - last seen ..." on the card, and the radar
+--      locator points to their last known direction.
 ----------------------------------------------------------------------
 
 local PD = _G.PlayerDetector
+local UnitName = PD.UnitName   -- v4.5.10: name + surname folded into "First Last" (Forever); same return shape
 if not PD then error("PlayerDetector core not loaded before CardFocus.lua!") end
 
 local GLOW = "Interface\\AddOns\\PlayerDetector\\Media\\HoverGlow"
@@ -76,6 +92,12 @@ end
 ----------------------------------------------------------------------
 -- Nameplate / box lookup by GUID
 ----------------------------------------------------------------------
+local function IsSecretVal(v) return issecretvalue ~= nil and issecretvalue(v) == true end
+local function SafeShown(f)
+    if not f or type(f.IsShown) ~= "function" then return false end
+    local ok, v = pcall(f.IsShown, f)
+    return ok and v == true
+end
 local function PlateUnit(plate)
     if not plate then return nil end
     return plate.namePlateUnitToken or (plate.UnitFrame and plate.UnitFrame.unit)
@@ -107,6 +129,30 @@ function PD.FindNamePlateByGUID(guid)
         end
     end
     return nil
+end
+
+-- v4.6.0: card key -> nameplate, box, unit token. Handles identity-hidden
+-- cards ("unit:nameplateN"), which have no GUID to match.
+function PD.CardResolvePlate(key)
+    if type(key) ~= "string" then return nil end
+    if key:find("^unit:") then
+        local unit = key:sub(6)
+        if not (C_NamePlate and C_NamePlate.GetNamePlateForUnit) then return nil end
+        local ok, plate = pcall(C_NamePlate.GetNamePlateForUnit, unit)
+        if not ok or not plate or IsSecretVal(plate) then return nil end
+        if plate.IsShown and not SafeShown(plate) then return nil end
+        local box = PD.boxByUnit and PD.boxByUnit[unit]
+        if not (box and box._cardKey == key and box._unit == unit and SafeShown(box)) then box = nil end
+        return plate, box, unit
+    end
+    local plate, box = PD.FindNamePlateByGUID(key)
+    if not plate then return nil end
+    local unit = PlateUnit(plate)
+    if box == nil and PD.boxByUnit and unit and type(unit) == "string" then
+        local b = PD.boxByUnit[unit]
+        if b and b._cardKey == key and SafeShown(b) then box = b end
+    end
+    return plate, box, unit
 end
 
 ----------------------------------------------------------------------
@@ -177,12 +223,44 @@ function PD.CardNotInViewHint(c)
     return "|cffaaaaaanot in view - last seen " .. ago .. " ago" .. (where and (", " .. where) or "") .. "|r"
 end
 
+-- v4.6.0: the arrow over the enemy (UIParent coordinates) and the box-owned fallback arrow
+local MARKER_SIZE = 40
+local function MarkerFrame()
+    if F.marker then return F.marker end
+    local layer = PD.GetHighlightLayer()
+    local m = PD.CreateOverlayFrame and PD.CreateOverlayFrame(layer, "PDCardHoverMarker") or CreateFrame("Frame", "PDCardHoverMarker", layer)
+    m:SetFrameStrata("HIGH")
+    m:EnableMouse(false)
+    m:SetSize(MARKER_SIZE, MARKER_SIZE)
+    m.arrow = m:CreateTexture(nil, "OVERLAY")
+    m.arrow:SetTexture(CHEVRON)
+    m.arrow:SetAllPoints(m)
+    m:Hide()
+    F.marker = m
+    return m
+end
+local function BoxArrow(box)
+    local t = box._pdHoverArrow
+    if not t then
+        t = box:CreateTexture(nil, "OVERLAY")
+        t:SetTexture(CHEVRON)
+        t:SetSize(MARKER_SIZE, MARKER_SIZE)
+        t:Hide()
+        box._pdHoverArrow = t
+    end
+    return t
+end
+local function Bob() return 4 + 6 * math.abs(math.sin((GetTime() - (F.hoverStart or 0)) * 4)) end
+
 local function HideHoverVisual()
     local h = F.hover
     if h then
         h:Hide()
         if h.tether then h.tether:Hide() end
     end
+    if F.marker then F.marker:Hide() end
+    if F.boxArrow then F.boxArrow:Hide(); F.boxArrow = nil end
+    F.hoverMode = nil
 end
 
 ----------------------------------------------------------------------
@@ -237,13 +315,45 @@ local function PlaceTargetCard(f, side, l, b, r, t)
     -- "right" and "clamp" (SetClampedToScreen keeps it on screen)
     return PD.GuardedAnchor("targetCard", f, "SetPoint", "LEFT", UIParent, "BOTTOMLEFT", r / s + TARGET_GAP, my)
 end
+-- arrow bottom-centre at screen pixel (x, y)
+local function PlaceMarker(m, x, y)
+    local sc = Scale(m)
+    m:ClearAllPoints()
+    return PD.GuardedAnchor("hoverMarker", m, "SetPoint", "BOTTOM", UIParent, "BOTTOMLEFT", x / sc, y / sc)
+end
+-- the plate's top centre if readable, else the anchor's
+local function ArrowPoint(plate, l, r, t)
+    local pl, _, pr, pt = PixRect(plate)
+    if pl then return (pl + pr) / 2, pt end
+    return (l + r) / 2, t
+end
 local function FollowHover()
+    if not F.hoverGuid then return false end
+    if F.hoverMode == "box" then
+        local t, box = F.boxArrow, F.hoverAnchor
+        if t and box then
+            t:ClearAllPoints()
+            t:SetPoint("BOTTOM", box, "TOP", 0, 24 + Bob())   -- the box's own texture, on the box
+        end
+        return true
+    end
+    if F.hoverMode ~= "coords" then return false end
     local h, a = F.hover, F.hoverAnchor
-    if not (h and a and F.hoverGuid and h:IsShown()) then return false end
+    if not (h and a and h:IsShown()) then return false end
     local l, b, r, t = PixRect(a)
-    if not l or not CoverRect(h, l, b, r, t) then HideHoverVisual(); return false end
+    if not l or not CoverRect(h, l, b, r, t) then
+        -- the client stopped giving coordinates: switch to the box arrow / hint on the next update
+        HideHoverVisual()
+        if PD.CardHoverUpdate then PD.CardHoverUpdate() end
+        return F.hoverMode ~= nil
+    end
     if h.tether then
         if F.hoverRow and PlaceTether(h.tether, F.hoverRow, l, r, t) then h.tether:Show() else h.tether:Hide() end
+    end
+    local m = F.marker
+    if m then
+        local ax, ay = ArrowPoint(F.hoverPlate, l, r, t)
+        if PlaceMarker(m, ax, ay + Bob()) then m:Show() else m:Hide() end
     end
     return true
 end
@@ -268,60 +378,103 @@ local function SleepFollowIfIdle()
     if j and not F.hoverGuid and not F.targetShownFor then j:Sleep() end
 end
 
--- Place (or re-place) the highlight for the hovered GUID. Returns true if a
--- plate was found.
+local function SetHint(hint)
+    if S.hoverHint ~= hint then
+        S.hoverHint = hint
+        PD.CardStackRender()
+    end
+end
+
+-- Place (or re-place) the hover visuals for the hovered card. Returns true
+-- when something is drawn in the world (arrow / outline).
+local HIDDEN_HINT = "|cffaaaaaaon screen - position hidden by the client|r"
+local HIDDEN_HINT_LOC = HIDDEN_HINT .. " |cff88ccff(radar points at them)|r"
 local function UpdateHover()
     -- The stack re-sorts; follow whoever is under the mouse now.
     if F.hoverRow and F.hoverRow.guid and F.hoverRow.guid ~= F.hoverGuid then
         F.hoverGuid = F.hoverRow.guid
         S.hoverGuid, S.hoverHint = F.hoverGuid, nil
+        HideHoverVisual()
     end
     local guid = F.hoverGuid
     if not guid then HideHoverVisual(); return false end
     local c = S.cards[guid]
-    local plate, box = PD.FindNamePlateByGUID(guid)
+    local plate, box, unit = PD.CardResolvePlate(guid)
     if not plate then
         HideHoverVisual()
-        local hint = PD.CardNotInViewHint(c) or "|cffaaaaaanot in view|r"
-        if S.hoverHint ~= hint then
-            S.hoverHint = hint
-            PD.CardStackRender()
+        F.hoverPlate, F.hoverAnchor = nil, nil
+        local located = PD.LocatorHover and PD.LocatorHover(guid, nil, c) or false
+        -- the hint text changes once a second at most: rebuild it only then (no garbage per tick)
+        local ago = (c and c.updatedAt) and math.floor(GetTime() - c.updatedAt) or -1
+        if F.hintFor ~= guid or F.hintAgo ~= ago or F.hintLoc ~= located or S.hoverHint == nil then
+            local hint = PD.CardNotInViewHint(c) or "|cffaaaaaanot in view|r"
+            if located then hint = hint .. " |cff88ccff(radar: last direction)|r" end
+            F.hintFor, F.hintAgo, F.hintLoc = guid, ago, located
+            SetHint(hint)
         end
-        F.hoverPlate = nil
         return false
     end
-    if S.hoverHint then
-        S.hoverHint = nil
-        PD.CardStackRender()
-    end
-    local h = HoverFrame()
+    local r, g, bl = ClassRGB(c and c.class)
     local anchor = box or plate
-    -- v4.5.6: read the box / plate rect; never anchor to it
+    -- 1. screen coordinates (read only; placed relative to UIParent)
     local l, b, rr, tt = PixRect(anchor)
-    if not l or not CoverRect(h, l, b, rr, tt) then HideHoverVisual(); F.hoverAnchor = nil; return false end
-    local r, g, b = ClassRGB(c and c.class)
-    for _, t in ipairs(h.edges) do t:SetVertexColor(r, g, b, 1) end
-    h.glow:SetVertexColor(r, g, b, 1)
-    h.chevron:SetVertexColor(1, 1, 1, 1)
-    local pulse = 0.55 + 0.45 * math.sin((GetTime() - (F.hoverStart or 0)) * 6)
-    h.glow:SetAlpha(pulse)
-    h:Show()
-    if h.tether then
-        if F.hoverRow and PlaceTether(h.tether, F.hoverRow, l, rr, tt) then
-            h.tether:SetVertexColor(r, g, b, 0.6)
-            h.tether:Show()
-        else
-            h.tether:Hide()
+    if l then
+        local h = HoverFrame()
+        if CoverRect(h, l, b, rr, tt) then
+            SetHint(nil)
+            if PD.LocatorHoverEnd then PD.LocatorHoverEnd() end
+            if F.boxArrow then F.boxArrow:Hide(); F.boxArrow = nil end
+            for _, t in ipairs(h.edges) do t:SetVertexColor(r, g, bl, 1) end
+            h.glow:SetVertexColor(r, g, bl, 1)
+            h.chevron:Hide()   -- v4.6.0: the bigger arrow (marker) replaces it
+            local pulse = 0.55 + 0.45 * math.sin((GetTime() - (F.hoverStart or 0)) * 6)
+            h.glow:SetAlpha(pulse)
+            h:Show()
+            if h.tether then
+                if F.hoverRow and PlaceTether(h.tether, F.hoverRow, l, rr, tt) then
+                    h.tether:SetVertexColor(r, g, bl, 0.6)
+                    h.tether:Show()
+                else
+                    h.tether:Hide()
+                end
+            end
+            local m = MarkerFrame()
+            m.arrow:SetVertexColor(r, g, bl, 1)
+            local ax, ay = ArrowPoint(plate, l, rr, tt)
+            if PlaceMarker(m, ax, ay + Bob()) then m:Show() else m:Hide() end
+            F.hoverPlate, F.hoverAnchor, F.hoverMode = plate, anchor, "coords"
+            WakeFollow()
+            return true
         end
     end
-    F.hoverPlate, F.hoverAnchor = plate, anchor
-    WakeFollow()
-    return true
+    -- 2. coordinates hidden by the client: an arrow owned by the enemy's box
+    if F.hover then F.hover:Hide(); if F.hover.tether then F.hover.tether:Hide() end end
+    if F.marker then F.marker:Hide() end
+    if box then
+        local t = BoxArrow(box)
+        if F.boxArrow and F.boxArrow ~= t then F.boxArrow:Hide() end
+        t:SetVertexColor(r, g, bl, 1)
+        t:ClearAllPoints()
+        t:SetPoint("BOTTOM", box, "TOP", 0, 24 + Bob())
+        t:Show()
+        F.boxArrow = t
+        SetHint(nil)
+        if PD.LocatorHoverEnd then PD.LocatorHoverEnd() end
+        F.hoverPlate, F.hoverAnchor, F.hoverMode = plate, box, "box"
+        WakeFollow()
+        return true
+    end
+    -- 3. a plate but no box and no coordinates: say so, let the radar point
+    F.hoverPlate, F.hoverAnchor, F.hoverMode = plate, nil, "hidden"
+    local located = PD.LocatorHover and PD.LocatorHover(guid, unit, c) and true or false
+    SetHint(located and HIDDEN_HINT_LOC or HIDDEN_HINT)   -- constant strings: no garbage per tick
+    return false
 end
 PD.CardHoverUpdate = UpdateHover
 
 function PD.CardHoverStart(guid, row)
     if not guid or not PD.GetSetting("cardHoverHighlight") then return end
+    if F.hoverGuid and F.hoverGuid ~= guid then HideHoverVisual() end
     F.hoverGuid, F.hoverRow, F.hoverStart = guid, row, GetTime()
     S.hoverGuid = guid
     UpdateHover()
@@ -336,6 +489,7 @@ function PD.CardHoverEnd(guid)
     local hadHint = S.hoverHint ~= nil
     S.hoverGuid, S.hoverHint = nil, nil
     HideHoverVisual()
+    if PD.LocatorHoverEnd then PD.LocatorHoverEnd() end
     SleepFollowIfIdle()
     if hadHint then PD.CardStackRender() end
 end

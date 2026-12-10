@@ -4,6 +4,7 @@
 ----------------------------------------------------------------------
 
 local PD = _G.PlayerDetector
+local UnitName = PD.UnitName   -- v4.5.10: name + surname folded into "First Last" (Forever); same return shape
 if not PD then error("PlayerDetector core not loaded before Combat.lua!") end
 
 local COMBATLOG_OBJECT_REACTION_HOSTILE = 0x00000040
@@ -258,9 +259,10 @@ end
 local function FindFriendlyInRenderRangeByGUID(targetGUID)
     if not targetGUID then return nil, nil end
 
-    -- Fast path: visible friendly player nameplates.
-    for i = 1, 40 do
-        local unit = "nameplate" .. i
+    -- Fast path: visible friendly player nameplates (v4.7.0: live plates only).
+    local PS = PD.plates
+    for k = 1, PS and PS.n or 40 do
+        local unit = PS and PS.list[k] or ("nameplate" .. k)
         if UnitExists(unit) and PD.SafeUnitGUID(unit) == targetGUID and PD.IsFriendlyPlayer(unit) then
             return unit, UnitName(unit)
         end
@@ -382,8 +384,9 @@ local function FindEnemyUnitByGuidOrName(guid, name)
         end
     end
 
-    for i = 1, 40 do
-        local unit = "nameplate" .. i
+    local PS = PD.plates   -- v4.7.0: live plates only
+    for k = 1, PS and PS.n or 40 do
+        local unit = PS and PS.list[k] or ("nameplate" .. k)
         if UnitMatchesEnemy(unit, guid, name) then
             return unit
         end
@@ -535,7 +538,7 @@ local function BuildCombatLogEnemyAlertInfo(info)
         local rec = PD.GetPvPRecordByGuidOrName and PD.GetPvPRecordByGuidOrName(info.guid, info.name)
         if rec then
             local kills = rec.weKilled or 0
-            local deaths = rec.killedUs or 0
+            local deaths = (PD.CountedKilledUs and PD.CountedKilledUs(rec)) or (rec.killedUs or 0)
             formatted = formatted .. string.format(" [PvP %dk/%dd]", kills, deaths)
         end
     end
@@ -852,8 +855,9 @@ local function ResolveEnemyRace(sourceGUID, sourceName)
         if race then return race end
     end
 
-    for i = 1, 40 do
-        local race = ReadRaceFromUnit("nameplate" .. i)
+    local PS = PD.plates   -- v4.7.0: live plates only
+    for k = 1, PS and PS.n or 40 do
+        local race = ReadRaceFromUnit(PS and PS.list[k] or ("nameplate" .. k))
         if race then return race end
     end
 
@@ -894,8 +898,9 @@ local function ResolveUnitByGUID(guid)
         end
     end
 
-    for i = 1, 40 do
-        local unit = "nameplate" .. i
+    local PS = PD.plates   -- v4.7.0: live plates only
+    for k = 1, PS and PS.n or 40 do
+        local unit = PS and PS.list[k] or ("nameplate" .. k)
         if UnitExists(unit) and PD.SafeUnitGUID(unit) == guid then
             return unit
         end
@@ -1216,8 +1221,9 @@ function PD.OnCombatLog()
         if PD.IsInExcludedZone() then
             -- Try to get info from target if they're attacking us
             local targetUnit = nil
-            for i = 1, 40 do
-                local unit = "nameplate" .. i
+            local PS = PD.plates   -- v4.7.0: live plates only
+            for k = 1, PS and PS.n or 40 do
+                local unit = PS and PS.list[k] or ("nameplate" .. k)
                 if UnitExists(unit) and PD.SafeUnitName(unit) == sourceName then
                     targetUnit = unit
                     break
@@ -1278,6 +1284,46 @@ function PD.OnCombatLog()
 end
 
 ----------------------------------------------------------------------
+-- v4.5.7: a death with no eligible enemy player (mob, fall, duel, unknown)
+----------------------------------------------------------------------
+function PD.RecordPveDeath(npcName, now, zone, mapID, x, y)
+    if not PD.db then return end
+    PD.db.deathLog = PD.db.deathLog or {}
+    table.insert(PD.db.deathLog, 1, {
+        time = now or time(),
+        kind = "pve",
+        npcName = npcName,
+        zone = zone or (GetZoneText and GetZoneText()) or "Unknown",
+        mapID = mapID,
+        x = x, y = y,
+        playerName = UnitName and UnitName("player") or "Unknown",
+        eventType = "pve_death",
+    })
+    if PD.attribution then
+        PD.attribution.pveDeaths = (PD.attribution.pveDeaths or 0) + 1
+    end
+end
+
+function PD.RecordDuelDeath(opponent, guid, now, zone, mapID, x, y)
+    if not PD.db then return end
+    PD.db.deathLog = PD.db.deathLog or {}
+    table.insert(PD.db.deathLog, 1, {
+        time = now or time(),
+        kind = "duel",
+        killer = opponent,
+        guid = guid,
+        zone = zone or (GetZoneText and GetZoneText()) or "Unknown",
+        mapID = mapID,
+        x = x, y = y,
+        playerName = UnitName and UnitName("player") or "Unknown",
+        eventType = "duel_loss",
+    })
+    if PD.attribution then
+        PD.attribution.duelDeaths = (PD.attribution.duelDeaths or 0) + 1
+    end
+end
+
+----------------------------------------------------------------------
 -- Player death handler
 ----------------------------------------------------------------------
 function PD.OnPlayerDead()
@@ -1297,47 +1343,77 @@ function PD.OnPlayerDead()
     local inInstance, instanceType = IsInInstance()
     local inStructuredPvP = inInstance and (instanceType == "pvp" or instanceType == "arena")
 
-    if killer and (now - PD.lastDamageSource.time) <= 5 then
-        -- VALIDATE: Only process if killer is a player (not NPC)
-        local killerGUID = PD.lastDamageSource.guid
-        local isPlayer = false
-
-        -- Check if GUID indicates a player
-        if IsUsableCombatValue(killerGUID) then
-            -- Player GUIDs start with "Player-" in modern WoW or match specific patterns in Classic
-            -- Canonical GUIDs are upper-cased ("PLAYER-..."), so match case-insensitively.
-            isPlayer = string.upper(killerGUID):match("^PLAYER%-") or
-                       (killerGUID:match("^0x0[0-9A-Fa-f]+") and tonumber(killerGUID:sub(5, 5), 16) == 0)
+    local src = PD.lastDamageSource
+    local kind = src.kind
+    -- v4.5.7: ForeverAttribution sets kind/eligible from the killing blow.
+    -- A Player- GUID or a name in recentEnemies / pvpRecord is not enough:
+    -- that is how party members and friendlies were blamed for mob deaths.
+    if kind ~= "pvp" and kind ~= "duel" then
+        local within = killer and src.time and (now - src.time) <= 5
+        if kind ~= "pve" and within and src.eligible == true then
+            kind = "pvp"
         end
-
-        -- Also check if killer is in our enemy list (which only tracks players)
-        if not isPlayer and PD.recentEnemies[killer] then
-            isPlayer = true
+    end
+    if kind == "pve" or not kind or (killer and kind ~= "pvp" and kind ~= "duel") then
+        if kind ~= "duel" then
+            local npcName = src.npcName or (kind == "pve" and killer) or nil
+            PD.RecordPveDeath(npcName, now, zone, mapID, x, y)
+            if npcName then
+                PD.ChatImportant(PD.ColorText("KILLED", 1, 0.5, 0) .. " by NPC: " .. npcName)
+            else
+                PD.ChatImportant(PD.ColorText("YOU DIED", 1, 0.5, 0))
+            end
+            if PD.PlayAlertSound then
+                PD.PlayAlertSound("death", "npc-death", 0.2, "Master")
+            end
+            PD.lastDamageSource.name = nil
+            PD.lastDamageSource.guid = nil
+            PD.lastDamageSource.time = 0
+            PD.lastDamageSource.source = nil
+            PD.lastDamageSource.kind = nil
+            PD.lastDamageSource.eligible = nil
+            return
         end
+    end
 
-        -- Also check pvpRecord (only players have PvP records)
+    if kind == "duel" then
+        PD.RecordDuelDeath(killer, src.guid, now, zone, mapID, x, y)
+        PD.ChatImportant(PD.ColorText("DUEL LOSS", 1, 0.7, 0.2) .. (killer and (" vs " .. killer) or ""))
+        if PD.PlayAlertSound then
+            PD.PlayAlertSound("death", "duel-death", 0.2, "Master")
+        end
+        PD.lastDamageSource.name = nil
+        PD.lastDamageSource.guid = nil
+        PD.lastDamageSource.time = 0
+        PD.lastDamageSource.source = nil
+        PD.lastDamageSource.kind = nil
+        PD.lastDamageSource.eligible = nil
+        return
+    end
+
+    if killer and (now - (src.time or 0)) <= 5 then
+        local killerGUID = src.guid
         local killerNormGuid = nil
         if IsUsableCombatValue(killerGUID) then
             killerNormGuid = (PD.NormalizePlayerGUID and PD.NormalizePlayerGUID(killerGUID)) or killerGUID
         end
-        if killer and killerNormGuid and PD.guidByName then
-            PD.guidByName[killer] = killerNormGuid
-        end
-        if not isPlayer and PD.GetPvPRecordByGuidOrName and PD.GetPvPRecordByGuidOrName(killerNormGuid, killer) then
-            isPlayer = true
-        end
-
-        if not isPlayer then
-            if PD.debugMode then PD.Debug("Death by NPC ignored for gank reporting: " .. killer) end
-            PD.ChatImportant(PD.ColorText("KILLED", 1, 0.5, 0) .. " by NPC: " .. killer)
+        local killerUnit = PD.FindUnitTokenForGUID and PD.FindUnitTokenForGUID(killerGUID) or nil
+        if PD.IsEligibleKiller and PD.IsEligibleKiller(killerUnit, killerGUID, killer) ~= true then
+            PD.RecordPveDeath(nil, now, zone, mapID, x, y)
+            PD.ChatImportant(PD.ColorText("YOU DIED", 1, 0.5, 0))
             if PD.PlayAlertSound then
                 PD.PlayAlertSound("death", "npc-death", 0.2, "Master")
             end
-            -- Reset damage source and return early
             PD.lastDamageSource.name = nil
             PD.lastDamageSource.guid = nil
             PD.lastDamageSource.time = 0
+            PD.lastDamageSource.source = nil
+            PD.lastDamageSource.kind = nil
+            PD.lastDamageSource.eligible = nil
             return
+        end
+        if killer and killerNormGuid and PD.guidByName then
+            PD.guidByName[killer] = killerNormGuid
         end
 
         PD.RecordCombatLogPvPOutcome(killerGUID, killer, "death", now)
@@ -1350,6 +1426,10 @@ function PD.OnPlayerDead()
             PD.db.pvpRecord[recordKey] = record
         end
         record.killedUs = tonumber(record.killedUs) or 0
+        if not record.faction and PD.playersByGUID and killerNormGuid and PD.playersByGUID[killerNormGuid] then
+            record.faction = PD.playersByGUID[killerNormGuid].faction
+        end
+        record.isEnemy = true
 
         -- Track reason (ganked vs killed)
         local reason = "killed"
@@ -1412,6 +1492,7 @@ function PD.OnPlayerDead()
             killerSpec = killerSpec,
             guid = PD.lastDamageSource.guid,
             attribution = PD.lastDamageSource.source,  -- "deathrecap" | "probable" (ForeverAttribution.lua)
+            kind = "pvp",
             eventType = reason == "camped" and "enemy_camped_you" or (reason == "ganked" and "enemy_ganked_you" or "enemy_killed_you"),
             zone = zone,
             mapID = mapID,
@@ -1433,7 +1514,7 @@ function PD.OnPlayerDead()
             end
         end
 
-        PD.ChatImportant(PD.ColorText("KILLED", 1, 0, 0) .. " by " .. killer .. " (Total deaths: " .. record.killedUs .. ")")
+        PD.ChatImportant(PD.ColorText("KILLED", 1, 0, 0) .. " by " .. killer .. " (Total deaths: " .. ((PD.CountedKilledUs and PD.CountedKilledUs(record)) or record.killedUs) .. ")")
         if PD.PlayAlertSound then
             local deathKind = (reason == "ganked" or reason == "camped") and "gank" or "death"
             PD.PlayAlertSound(deathKind, killerGuid or killer or "death", 0.2, "Master")
@@ -1460,7 +1541,7 @@ function PD.OnPlayerDead()
 
         -- Auto-report gank to channels
         if (not inStructuredPvP) and PD.db.gankReportEnabled ~= false then  -- enabled by default
-            PD.ReportGank(killer, enemy, zone, x, y, record.killedUs, reason)
+            PD.ReportGank(killer, enemy, zone, x, y, (PD.CountedKilledUs and PD.CountedKilledUs(record)) or record.killedUs, reason)
         end
     else
         PD.ChatImportant(PD.ColorText("YOU DIED", 1, 0.5, 0))

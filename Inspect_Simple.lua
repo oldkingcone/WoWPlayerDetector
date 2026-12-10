@@ -4,6 +4,7 @@
 ----------------------------------------------------------------------
 
 local PD = _G.PlayerDetector
+local UnitName = PD.UnitName   -- v4.5.10: name + surname folded into "First Last" (Forever); same return shape
 if not PD then error("PlayerDetector core not loaded before Inspect_Simple.lua!") end
 
 -- Item slot IDs for gear calculation (all equipment slots)

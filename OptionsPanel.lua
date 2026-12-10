@@ -40,10 +40,18 @@ local CHECKBOXES = {
     -- v4.4.1
     { key = "detectionRangeBoost", label = "Detection range: raise the nameplate distance to the client maximum (out of combat; turning it off restores your values; /pd range)",
       onChange = function(v) if v then PD.DetectionRangeApply("options") else PD.DetectionRangeRestore("options") end end },
+    { key = "offscreenPlates", label = "Targeted / attacker detection behind you: keep nameplates of enemies that fight you even when they are behind the camera (nameplateShowOffscreen; out of combat; turning it off restores your value; /pd range offscreen)",
+      onChange = function() if PD.DetectionOffscreenApply then PD.DetectionOffscreenApply("options") end end },
+    { key = "boxesWithoutPlates", label = "Keep enemy boxes when you turn nameplates off: Blizzard's enemy plate visuals are hidden, the boxes stay (V key / nameplateShowEnemies; /pd plates hidden)",
+      onChange = function() if PD.HiddenPlatesUpdate then PD.HiddenPlatesUpdate() end end },
+    { key = "ring360", label = "360 detection ring: alert and point the radar at enemies found by any source (party/raid targets, soft target, arena, group sightings, say/yell nearby, plates behind the camera), not only plates in view (/pd ring)",
+      onChange = function(v) if v then PD.RingApplyCVars("options") else PD.RingRestoreCVars("options") end end },
     { key = "extraSightings", label = "Also detect enemies without a nameplate: mouseover, target's target, focus, party/raid targets (cards only)" },
     -- v4.4.0
     { key = "radarEnabled", label = "Radar: dot per visible enemy nameplate (screen-position approximation; /pd radar)",
       onChange = function() if PD.RadarRefresh then PD.RadarRefresh() end end },
+    { key = "radarLocator", label = "Radar locator: rim pointers to enemies targeting you (red) and your target (gold); faded = last known (/pd radar locator)",
+      onChange = function(v) if not v and PD.LocatorClear then PD.LocatorClear() end if PD.RadarRefresh then PD.RadarRefresh() end end },
     { key = "radarLocked", label = "Lock the radar position (uncheck to drag it)",
       onChange = function() if PD.RadarFrame then PD.RadarFrame(); PD.RadarApplyLock(); PD.RadarRefresh() end end },
     { key = "offscreenArrows", label = "Arrow at the screen edge for a few seconds when an enemy plate leaves the screen" },
@@ -57,6 +65,42 @@ local CHECKBOXES = {
     { key = "resCampAlert", label = "Banner when you are killed again shortly after reviving (\"RES-CAMPED\")" },
     { key = "corpseWarning", label = "Banner on revive listing enemies near your corpse" },
     { key = "safetyResync", label = "Self-heal: re-check all nameplates every 0.75 s while enemies are around" },
+    -- v4.6.0
+    { key = "cardClickTarget", label = "Click an enemy card to target them (right-click: focus, shift-click: profile); in combat the cards keep their targets until combat ends (/pd cards click)",
+      onChange = function() if PD.CardClickSync then PD.CardClickSync() end if PD.CardStackRender then PD.CardStackRender() end end },
+    { key = "levelTint", label = "Level-gap tint: colour card borders, box bars and alert levels by level difference (?? = skull; /pd leveltint)",
+      onChange = function() if PD.CardStackRender then PD.CardStackRender() end end },
+    { key = "guildWatchAlerts", label = "Guild watch: members of watched guilds alert like KOS (\"GUILD WATCH\"; /pd guild add <Guild Name>)" },
+    { key = "quietZones", label = "Quiet zones: softer alerts in cities, sanctuaries, instances and your listed zones (/pd quiet)" },
+    { key = "quietCities", label = "Quiet zones: cities and inns (resting)" },
+    { key = "quietSanctuary", label = "Quiet zones: sanctuaries" },
+    { key = "quietInstances", label = "Quiet zones: battlegrounds, arenas, dungeons and raids" },
+    { key = "quietKeepCritical", label = "Quiet zones: still play KOS / guild watch / targeting-you alerts" },
+    { key = "respawnCampWarn", label = "Respawn camping: warn when the same enemy kills you again soon, and alert when your killer is back (/pd respawn)" },
+    -- v4.7.0
+    { key = "historyCompact", label = "Compact history: shared name table, compact records, encounters older than 90 days packed per month (lossless; /pd db stats)" },
+    { key = "adaptivePolling", label = "Adaptive polling: scan faster in combat or with enemies near, slower when resting with nobody around (/pd perf)",
+      onChange = function() if PD.PaceUpdate then PD.PaceUpdate(true) end end },
+    { key = "cardSortThreat", label = "Sort the enemy cards by ganker threat (kills on you, first hits, attacks; fades over time)",
+      onChange = function() if PD.CardStackRender then PD.CardStackRender() end end },
+    { key = "kosSortThreat", label = "Sort /pd kos by ganker threat (/pd threat)" },
+    { key = "fightReplay", label = "Fight replay: record a short timeline of each encounter (/pd replay last)" },
+    { key = "stealthRadar", label = "Stealth radar: \"stealther nearby\" with the last bearing on the locator (/pd stealth)" },
+    { key = "lastKnownPins", label = "Last-known pins: where enemies were last seen, on the world map (fading)",
+      onChange = function() if PD.LastKnownWake then PD.LastKnownWake() end end },
+    { key = "lastKnownMinimap", label = "Last-known pins on the minimap too",
+      onChange = function() if PD.LastKnownWake then PD.LastKnownWake() end end },
+    { key = "groupCallouts", label = "Group callouts: tell your party / raid about KOS, gankers, stealthers and ganks nearby (throttled; off by default)" },
+    { key = "gankSpotAlert", label = "Gank nearby: alert when a friendly player near you is killed by enemy players" },
+    { key = "allyKillCredit", label = "Ally kill credit: count your group's killing blows on enemies you track (kept apart from your own kills)" },
+    { key = "sharedSightings", label = "Shared sightings: swap enemy sightings with group members who use PlayerDetector (silent; never adds to KOS)" },
+    { key = "sharedSightingsSend", label = "Shared sightings: send yours too" },
+    { key = "autoRaidMarker", label = "Auto skull: mark your target with a skull when it is on your KOS list (out of combat only)" },
+    { key = "updateCheck", label = "Update check: when at least two group or guild members run a newer PlayerDetector, mention it once (/pd version, /pd update)" },
+    { key = "pvpTargetOnlyBoxes", label = "Battlegrounds and arenas: all enemy boxes, except while you have an enemy player targeted (then only that player; /pd boxes pvp)",
+      onChange = function() if PD.BoxModeUpdate then PD.BoxModeUpdate() end end },
+    { key = "worldPvpTargetOnlyBoxes", label = "Open world: the same (on by default; /pd boxes world)",
+      onChange = function() if PD.BoxModeUpdate then PD.BoxModeUpdate() end end },
 }
 
 local NUMBERS = {
@@ -76,6 +120,13 @@ local NUMBERS = {
     { key = "radarScale", label = "Radar scale (%)", min = 50, max = 200,
       onChange = function() if PD.RadarApplyScale then PD.RadarApplyScale() end end },
     { key = "resCampWindow", label = "Res-camped: killed again within (seconds) of reviving", min = 10, max = 600 },
+    { key = "respawnCampMinutes", label = "Respawn camping: same killer again within (minutes)", min = 1, max = 60 },
+    -- v4.7.0
+    { key = "threatHalfLifeDays", label = "Ganker threat: halves every (days)", min = 1, max = 365 },
+    { key = "stealthRadarSeconds", label = "Stealth radar: keep the bearing for (seconds)", min = 5, max = 120 },
+    { key = "lastKnownMinutes", label = "Last-known pins: fade out over (minutes)", min = 1, max = 60 },
+    { key = "groupCalloutGap", label = "Group callouts: at most one every (seconds)", min = 3, max = 300 },
+    { key = "calloutThreatMin", label = "Group callouts: ganker threat needed", min = 1, max = 100 },
 }
 
 -- v4.3.3: cycling choice buttons.
@@ -86,6 +137,8 @@ local CHOICES = {
       onChange = function() if PD.MapMarkersRender then PD.MapMarkersRender() end end },
     { key = "deathMarkerColor", label = "Death marker colour", values = { "crimson", "white", "pink" },
       onChange = function() if PD.MapMarkersRender then PD.MapMarkersRender() end end },
+    { key = "quietMode", label = "Quiet zones: soften = brief silent banners; mute = no banners or sounds", values = { "soften", "mute" } },
+    { key = "groupCalloutChannel", label = "Group callouts go out as: chat = party/raid chat, addon = addon message only", values = { "chat", "addon" } },
     { key = "chatLevel", label = "Chat messages: important = kills, deaths, revenge, KOS, gank summary; all = old behaviour", values = { "important", "all", "none" } },
 }
 

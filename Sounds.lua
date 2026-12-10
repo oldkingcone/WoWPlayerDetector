@@ -360,6 +360,7 @@ function PD.PlayAlert(event, force)
         if PD.GetSetting("soundEnabled") == false then stats.muted = stats.muted + 1; return false, "sounds off" end
         if not PD.AlertSoundEnabled(event) then stats.muted = stats.muted + 1; return false, "event off" end
         if PD.GetSetting("soundMuteResting") and Resting() then stats.muted = stats.muted + 1; return false, "resting" end
+        if PD.QuietBlocksSound and PD.QuietBlocksSound(event) then stats.muted = stats.muted + 1; return false, "quiet zone" end   -- v4.6.0
     end
     local now = GetTime()
     if not force then

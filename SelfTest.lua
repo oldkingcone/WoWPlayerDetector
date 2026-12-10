@@ -12,12 +12,14 @@ if not PD then error("PlayerDetector core not loaded before SelfTest.lua!") end
 
 -- Must match PlayerDetector.toc (the harness checks it).
 PD.EXPECTED_FILES = {
-    "Core.lua", "Helpers.lua", "Utils.lua", "Driver.lua", "SpecCodex.lua", "Highlight.lua", "Tooltip.lua", "Inspect_Simple.lua",
+    "Core.lua", "Helpers.lua", "Utils.lua", "Driver.lua", "Plates.lua", "SpecCodex.lua", "Highlight.lua", "Tooltip.lua", "Inspect_Simple.lua",
     "Combat.lua", "Detection.lua", "Toxic.lua", "PvP.lua", "MapMarkers.lua", "KillNotification.lua",
-    "ForeverAttribution.lua", "Rivals.lua", "Sounds.lua", "Appearance.lua", "Banner.lua", "CardStack.lua", "CardFocus.lua", "KOS.lua",
-    "GankTracker.lua", "GankReport.lua", "GankMap.lua", "GankersDialog.lua", "Census.lua", "SharedKOS.lua",
+    "ForeverAttribution.lua", "Rivals.lua", "Sounds.lua", "Appearance.lua", "Banner.lua", "CardStack.lua", "CardFocus.lua", "CardClick.lua", "LevelTint.lua", "KOS.lua",
+    "GankTracker.lua", "HistoryStore.lua", "GankReport.lua", "GankMap.lua", "GankersDialog.lua", "Census.lua", "SharedKOS.lua", "KOSImport.lua",
+    "GuildWatch.lua", "QuietZones.lua", "RespawnCamp.lua", "Profiles.lua",
+    "GankerThreat.lua", "Replay.lua", "StealthRadar.lua", "LastKnown.lua", "GroupTools.lua", "UpdateCheck.lua", "BoxMode.lua",
     "StatsWindow.lua", "OptionsPanel.lua", "ConfigWindow.lua", "MinimapButton.lua", "LiveCombat.lua", "Radar.lua",
-    "DetectionRange.lua", "SelfTest.lua", "Commands.lua",
+    "DetectionRange.lua", "HiddenPlates.lua", "Ring360.lua", "SelfTest.lua", "Commands.lua",
 }
 
 local function Out(ok, label, detail)
@@ -139,6 +141,10 @@ function PD.SelfTestReport()
     local meta = C_AddOns and C_AddOns.GetAddOnMetadata and C_AddOns.GetAddOnMetadata("PlayerDetector", "Version")
     R(meta == PD.CODE_VERSION, "version", "TOC says " .. tostring(meta) .. ", code is " .. tostring(PD.CODE_VERSION)
         .. (meta ~= PD.CODE_VERSION and " -> MIXED/OLD INSTALL: delete Interface\\AddOns\\PlayerDetector and unzip again" or ""))
+    local built = PD.VersionBuild and PD.VersionBuild(PD.VERSION)
+    R(PD.BUILD ~= nil and built ~= nil and PD.BUILD == built and PD.VERSION == meta, "build",
+        "BUILD " .. tostring(PD.BUILD) .. " must equal VersionBuild(" .. tostring(PD.VERSION) .. ") = " .. tostring(built)
+            .. " and the TOC Version")
     local iface = C_AddOns and C_AddOns.GetAddOnInterfaceVersion and select(2, pcall(C_AddOns.GetAddOnInterfaceVersion, "PlayerDetector"))
     local build = GetBuildInfo and select(4, GetBuildInfo())
     Out(nil, "interface", "TOC " .. tostring(iface) .. ", client " .. tostring(build))

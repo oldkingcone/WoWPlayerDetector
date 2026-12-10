@@ -4,6 +4,7 @@
 ----------------------------------------------------------------------
 
 local PD = _G.PlayerDetector
+local UnitName = PD.UnitName   -- v4.5.10: name + surname folded into "First Last" (Forever); same return shape
 if not PD then error("PlayerDetector core not loaded before Tooltip.lua!") end
 
 local UnitIsPlayer = PD.UnitIsPlayer
@@ -89,7 +90,7 @@ local function OnTooltipSetUnit(tooltip)
             else
                 local rec = PD.GetPvPRecordByGuidOrName and PD.GetPvPRecordByGuidOrName(guid, name)
                 if rec then
-                    tooltip:AddLine("PvP: " .. (rec.weKilled or 0) .. " kills / " .. (rec.killedUs or 0) .. " deaths", 0.7, 0.7, 0.7)
+                    tooltip:AddLine("PvP: " .. (rec.weKilled or 0) .. " kills / " .. ((PD.CountedKilledUs and PD.CountedKilledUs(rec)) or (rec.killedUs or 0)) .. " deaths", 0.7, 0.7, 0.7)
                 end
             end
 

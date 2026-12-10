@@ -41,7 +41,7 @@ function PD.BuildStatsLines()
     local totalK, totalD, rivals, revenges, camps = 0, 0, 0, 0, 0
     for _, rec in pairs((PD.db and PD.db.pvpRecord) or {}) do
         if type(rec) == "table" then
-            local k, d = tonumber(rec.weKilled) or 0, tonumber(rec.killedUs) or 0
+            local k, d = tonumber(rec.weKilled) or 0, (PD.CountedKilledUs and PD.CountedKilledUs(rec)) or (tonumber(rec.killedUs) or 0)
             totalK, totalD = totalK + k, totalD + d
             if k > 0 or d > 0 then rivals = rivals + 1 end
             revenges = revenges + (rec.revenges or 0)

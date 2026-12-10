@@ -31,6 +31,7 @@ local DEFAULTS = {
     radarLocked = true,
     radarScale = 100,       -- percent
     offscreenArrows = true,
+    radarLocator = true,    -- v4.5.8: rim pointers to enemies targeting you + your target
 }
 for k, v in pairs(DEFAULTS) do
     if PD.ENHANCEMENT_DEFAULTS[k] == nil then PD.ENHANCEMENT_DEFAULTS[k] = v end
@@ -222,7 +223,7 @@ function PD.RadarCollect()
                     local rec = PD.GetPvPRecordByGuidOrName and PD.GetPvPRecordByGuidOrName(guid, name)
                     e.who, e.flagsAt = who, now
                     e.kos = kos and true or false
-                    e.ganker = rec and (rec.killedUs or 0) > 0 or false
+                    e.ganker = rec and ((PD.CountedKilledUs and PD.CountedKilledUs(rec)) or (rec.killedUs or 0)) > 0 or false
                 end
                 e.unit, e.dx, e.dy, e.norm, e.near = unit, dx, dy, norm, near == true
                 e.threat = card and card.threatScore
@@ -235,28 +236,447 @@ function PD.RadarCollect()
     return list, refKind
 end
 
+----------------------------------------------------------------------
+-- v4.5.8 locator: real bearings on the radar rim for every enemy player that
+-- targets you and for your current target (enemy players). Before 4.5.8 the
+-- ring only had dots for plates (nothing when plates were off or behind the
+-- camera), so it looked like a static compass.
+-- Bearing sources, best first:
+--   "world":  UnitPosition of you and of the unit (when the client gives both,
+--             same map) against GetPlayerFacing: up = where your character faces.
+--   "screen": the unit's nameplate centre relative to the screen centre (read
+--             coordinates only; nothing is anchored to a plate): up = in front
+--             of the camera, left/right = left/right on screen.
+--   "last":   no fresh source: the last bearing stays, fading out over
+--             LOC_FADE s. After that the pointer is hidden and the unit is
+--             listed as "direction unknown" (dim) - never a made-up pointer.
+-- Pointers are textures of the radar frame (a UIParent child). Records and
+-- textures are pooled: no allocation per tick.
+----------------------------------------------------------------------
+local LOC_FADE = 5.0      -- s: a bearing with no fresh source fades out over this
+local LOC_GONE_FADE = 1.0 -- s: a unit that stopped targeting you / is no longer your target
+local LOC_MAX = 8         -- pointers drawn
+local LOC_RECS = 16       -- pooled records
+local PI = math.pi
+local ATAN2 = math.atan2 or function(y, x) return math.atan(y, x) end
+local LOC = R.loc or { recs = {}, byKey = {}, gen = 0, active = 0, unknown = 0, pointers = {}, ticks = 0 }
+R.loc = LOC
+PD.radarLocator = LOC
+
+-- Pure (tested): radar angle (radians, 0 = right, counter-clockwise, pi/2 = up)
+-- of a plate at screen point (px, py) seen from the screen centre (cx, cy).
+function PD.LocatorScreenAngle(px, py, cx, cy)
+    local vx, vy = px - cx, py - cy
+    if vx * vx + vy * vy < 4 then return PI / 2 end      -- dead centre = straight ahead
+    return ATAN2(vy, vx)
+end
+
+-- Pure (tested): radar angle from world positions. UnitPosition's first value
+-- grows to the north, the second to the west; GetPlayerFacing is 0 = north,
+-- counter-clockwise. Up on the radar = the direction you face.
+function PD.LocatorWorldAngle(pa, pb, ua, ub, facing)
+    local da, db = ua - pa, ub - pb
+    if da * da + db * db < 0.25 then return nil end      -- on top of you: no direction
+    return PI / 2 + (ATAN2(db, da) - facing)
+end
+
+local function Num4(fn, u)
+    if type(fn) ~= "function" then return nil end
+    local ok, a, b, _, m = pcall(fn, u)
+    if not ok or IsSecret(a) or IsSecret(b) or IsSecret(m) then return nil end
+    if type(a) ~= "number" or type(b) ~= "number" then return nil end
+    return a, b, m
+end
+
+local LOC_PLATES = {}
+for i = 1, 40 do LOC_PLATES[i] = "nameplate" .. i end
+local LOC_TOK_TARGET = "target"
+
+-- bearing of unit token U: angle, source ("world" / "screen") or nil
+local function LocBearing(U, pa, pb, pm, facing, cx, cy)
+    if pa and facing then
+        local ua, ub, um = Num4(UnitPosition, U)
+        if ua and (pm == nil or um == nil or um == pm) then
+            local ang = PD.LocatorWorldAngle(pa, pb, ua, ub, facing)
+            if ang then return ang, "world" end
+        end
+    end
+    local px, py
+    if PD.LivePlateScreenPos then px, py = PD.LivePlateScreenPos(U) end
+    if not px then
+        -- not a plate token: the plate of the same unit, if it has one
+        local set = PD.live and PD.live.plateSet
+        for i = 1, 40 do
+            local p = LOC_PLATES[i]
+            if (not set or set[p]) and p ~= U and SB(UnitExists, p) and SB(UnitIsUnit, U, p) == true then
+                px, py = PD.LivePlateScreenPos(p)
+                break
+            end
+        end
+    end
+    if px then return PD.LocatorScreenAngle(px, py, cx, cy), "screen" end
+    return nil
+end
+
+-- v4.7.5: bearing of a unit token for the 360 ring: angle, source, facing (no allocation)
+function PD.LocatorUnitBearing(U)
+    local W, H = 1920, 1080
+    if PD.LiveScreenSize then W, H = PD.LiveScreenSize() end
+    local pa, pb, pm = Num4(UnitPosition, "player")
+    local facing
+    if type(GetPlayerFacing) == "function" then
+        local okF, f = pcall(GetPlayerFacing)
+        if okF and Usable(f) and type(f) == "number" then facing = f end
+    end
+    local ang, src = LocBearing(U, pa, pb, pm, facing, W / 2, H / 2)
+    return ang, src, facing
+end
+PD.RADAR_TEX_ARROW = TEX_ARROW
+
+local function LocRec(key)
+    local rec = LOC.byKey[key]
+    if rec then return rec end
+    local recs = LOC.recs
+    for i = 1, #recs do
+        if recs[i].free then rec = recs[i]; break end
+    end
+    if not rec then
+        if #recs >= LOC_RECS then return nil end
+        rec = {}
+        recs[#recs + 1] = rec
+    end
+    rec.free, rec.key, rec.gen, rec.angle, rec.src, rec.seenAt, rec.goneAt = false, key, 0, nil, nil, nil, nil
+    rec.onMe, rec.isTarget, rec.fresh, rec.name, rec.class = false, false, false, nil, nil
+    LOC.byKey[key] = rec
+    return rec
+end
+
+local function LocTouch(U, gen, now, kind, pa, pb, pm, facing, cx, cy)
+    local key = PD.SafeUnitGUID and PD.SafeUnitGUID(U)
+    if key == nil then key = U end                      -- static token string: no allocation
+    local rec = LocRec(key)
+    if not rec then return end
+    if rec.gen ~= gen then rec.gen = gen; rec.onMe = false; rec.isTarget = false; rec.fresh = false end
+    rec.goneAt = nil
+    if kind == "target" then rec.isTarget = true else rec.onMe = true end
+    if not rec.fresh then
+        local ang, src = LocBearing(U, pa, pb, pm, facing, cx, cy)
+        if ang then rec.angle, rec.src, rec.seenAt, rec.fresh = ang, src, now, true end
+    end
+    if rec.name == nil then
+        rec.name = PD.SafeUnitName and PD.SafeUnitName(U) or nil
+        local okC, _, cls = pcall(UnitClass, U)
+        if okC and Usable(cls) and type(cls) == "string" then rec.class = cls end
+    end
+end
+
+local function LocLive(U)
+    return SB(UnitExists, U) == true and SB(UnitIsPlayer, U) == true and SB(UnitIsDeadOrGhost, U) ~= true
+        and PD.IsEnemyPlayer and PD.IsEnemyPlayer(U) and true or false
+end
+
+-- v4.6.0: hovering a card whose enemy has no visible plate (or whose plate
+-- position the client hides) points the radar at them: a cyan pointer from
+-- their unit token (world / screen bearing) or their last plate position.
+LOC.hover = LOC.hover or { active = false }
+local HOV = LOC.hover
+local function HoverBearing(pa, pb, pm, facing, cx, cy)
+    if HOV.unit then
+        local ang = LocBearing(HOV.unit, pa, pb, pm, facing, cx, cy)
+        if ang then return ang end
+    end
+    local c = HOV.card
+    if c and type(c.lastPx) == "number" and type(c.lastPy) == "number" then
+        return PD.LocatorScreenAngle(c.lastPx, c.lastPy, cx, cy)
+    end
+    return nil
+end
+local function HoverRefresh()
+    local W, H = 1920, 1080
+    if PD.LiveScreenSize then W, H = PD.LiveScreenSize() end
+    local pa, pb, pm = Num4(UnitPosition, "player")
+    local facing
+    if type(GetPlayerFacing) == "function" then
+        local okF, f = pcall(GetPlayerFacing)
+        if okF and Usable(f) and type(f) == "number" then facing = f end
+    end
+    HOV.angle = HoverBearing(pa, pb, pm, facing, W / 2, H / 2)
+end
+function PD.LocatorHover(key, unit, card)
+    if PD.GetSetting("radarLocator") == false or PD.GetSetting("radarEnabled") == false then
+        HOV.active = false
+        return false
+    end
+    HOV.key, HOV.unit, HOV.card, HOV.active = key, unit, card, true
+    HoverRefresh()
+    if R.job and not R.job.active and not R.job:IsCancelled() then R.job:Resume() end
+    return HOV.angle ~= nil
+end
+function PD.LocatorHoverEnd()
+    if not HOV.active then return end
+    HOV.active, HOV.key, HOV.unit, HOV.card, HOV.angle = false, nil, nil, nil, nil
+    if LOC.hoverPtr then LOC.hoverPtr:Hide() end
+end
+
+-- Rebuild the locator model. Returns the number of pointers to draw.
+function PD.LocatorUpdate()
+    local now = GetTime()
+    LOC.gen = LOC.gen + 1
+    LOC.ticks = LOC.ticks + 1
+    local gen = LOC.gen
+    local W, H = 1920, 1080
+    if PD.LiveScreenSize then W, H = PD.LiveScreenSize() end
+    local cx, cy = W / 2, H / 2
+    local pa, pb, pm = Num4(UnitPosition, "player")
+    local facing
+    if type(GetPlayerFacing) == "function" then
+        local okF, f = pcall(GetPlayerFacing)
+        if okF and Usable(f) and type(f) == "number" then facing = f end
+    end
+    if PD.GetSetting("radarLocator") ~= false then
+        -- enemies targeting you: every token the target watch knows (plates included)
+        local TW = PD.targetWatch
+        local toks = TW and TW.tokens
+        local tof = TW and TW.targetOf
+        if toks and tof then
+            for i = 1, #toks do
+                local T = toks[i]
+                local tt = tof[T]
+                if tt and SB(UnitExists, T) == true and SB(UnitIsUnit, tt, "player") == true and LocLive(T) then
+                    LocTouch(T, gen, now, "onme", pa, pb, pm, facing, cx, cy)
+                end
+            end
+        else
+            for i = 1, 40 do
+                local p = LOC_PLATES[i]
+                local L = PD.live
+                if L and L.onMeUnits and L.onMeUnits[p] and LocLive(p) then LocTouch(p, gen, now, "onme", pa, pb, pm, facing, cx, cy) end
+            end
+        end
+        -- your target
+        if LocLive(LOC_TOK_TARGET) then LocTouch(LOC_TOK_TARGET, gen, now, "target", pa, pb, pm, facing, cx, cy) end
+    end
+    local active, unknown = 0, 0
+    for i = 1, #LOC.recs do
+        local rec = LOC.recs[i]
+        if not rec.free then
+            if rec.gen ~= gen and not rec.goneAt then rec.goneAt = now end
+            local alpha = 0
+            if rec.goneAt then
+                local age = now - rec.goneAt
+                if rec.seenAt and age < LOC_GONE_FADE then alpha = 0.6 * (1 - age / LOC_GONE_FADE) end
+                if age >= LOC_GONE_FADE then
+                    rec.free = true
+                    LOC.byKey[rec.key] = nil
+                end
+            elseif rec.seenAt then
+                local age = now - rec.seenAt
+                if rec.fresh then alpha = 1
+                elseif age < LOC_FADE then alpha = 0.85 * (1 - age / LOC_FADE); rec.src = "last"
+                else unknown = unknown + 1 end
+            else
+                unknown = unknown + 1
+            end
+            rec.alpha = alpha
+            if alpha > 0 and not rec.free then active = active + 1 end
+        end
+    end
+    LOC.active, LOC.unknown = active, unknown
+    if HOV.active then HoverRefresh() end
+    -- v4.7.5: 360 ring detections (any source) not already drawn above; counted
+    -- apart (LOC.* stays the locator's own), returned together so the radar shows
+    if PD.RingUpdate then
+        local ra, ru = PD.RingUpdate(now, facing)
+        return active + ra, unknown + ru
+    end
+    return active, unknown
+end
+
+local function LocPointer(f, i)
+    local p = LOC.pointers[i]
+    if p then return p end
+    p = f:CreateTexture(nil, "OVERLAY")
+    p:SetTexture(TEX_ARROW)
+    p:SetSize(16, 16)
+    p:Hide()
+    LOC.pointers[i] = p
+    return p
+end
+
+-- draw the model on the radar rim (frame f exists)
+local function LocatorDraw(f)
+    local radius = SIZE / 2 - 2
+    local n = 0
+    local t = GetTime()
+    for i = 1, #LOC.recs do
+        local rec = LOC.recs[i]
+        if not rec.free and (rec.alpha or 0) > 0 and rec.angle and n < LOC_MAX then
+            n = n + 1
+            local p = LocPointer(f, n)
+            local x, y = math.cos(rec.angle) * radius, math.sin(rec.angle) * radius
+            p:ClearAllPoints()
+            if PD.GuardedAnchor then PD.GuardedAnchor("radar locator", p, "SetPoint", "CENTER", f, "CENTER", x, y)
+            else p:SetPoint("CENTER", f, "CENTER", x, y) end
+            p:SetRotation(rec.angle - PI / 2)      -- the art points up
+            local a = rec.alpha
+            if rec.onMe and rec.fresh then a = a * (0.6 + 0.4 * math.abs(math.sin(t * 6))) end
+            if rec.onMe and rec.isTarget then p:SetVertexColor(1, 0.55, 0.1, a)       -- targets you and is your target
+            elseif rec.onMe then p:SetVertexColor(1, 0.15, 0.15, a)                   -- targets you
+            else p:SetVertexColor(1, 0.85, 0.1, a) end                                -- your target
+            p:SetSize(rec.isTarget and 18 or 16, rec.isTarget and 18 or 16)
+            p:Show()
+            rec.drawn, rec.drawX, rec.drawY = true, x, y
+        else
+            rec.drawn = false
+        end
+    end
+    for i = n + 1, #LOC.pointers do LOC.pointers[i]:Hide() end
+    LOC.drawn = n
+    if PD.RingDraw then PD.RingDraw(f, radius, t, TEX_ARROW) end   -- v4.7.5 360 ring pointers
+    -- v4.6.0: hovered card pointer
+    if HOV.active and HOV.angle then
+        local p = LOC.hoverPtr
+        if not p then
+            p = f:CreateTexture(nil, "OVERLAY")
+            p:SetTexture(TEX_ARROW)
+            p:SetSize(20, 20)
+            LOC.hoverPtr = p
+        end
+        local x, y = math.cos(HOV.angle) * radius, math.sin(HOV.angle) * radius
+        p:ClearAllPoints()
+        if PD.GuardedAnchor then PD.GuardedAnchor("radar locator", p, "SetPoint", "CENTER", f, "CENTER", x, y)
+        else p:SetPoint("CENTER", f, "CENTER", x, y) end
+        p:SetRotation(HOV.angle - PI / 2)
+        p:SetVertexColor(0.3, 0.9, 1, 0.6 + 0.4 * math.abs(math.sin(t * 5)))
+        p:Show()
+        HOV.drawn = true
+    else
+        if LOC.hoverPtr then LOC.hoverPtr:Hide() end
+        HOV.drawn = false
+    end
+    -- v4.7.0: stealther pointer (purple) at the last bearing, fading out; text at the top
+    local sAng, sAlpha
+    if PD.StealthRadarBearing then
+        local pa, pb, pm = Num4(UnitPosition, "player")
+        local facing
+        if type(GetPlayerFacing) == "function" then
+            local okF, fa = pcall(GetPlayerFacing)
+            if okF and Usable(fa) and type(fa) == "number" then facing = fa end
+        end
+        sAng, sAlpha = PD.StealthRadarBearing(pa, pb, pm, facing)
+    end
+    local sp = LOC.stealthPtr
+    if sAlpha and sAng then
+        if not sp then
+            sp = f:CreateTexture(nil, "OVERLAY")
+            sp:SetTexture(TEX_ARROW)
+            sp:SetSize(20, 20)
+            LOC.stealthPtr = sp
+        end
+        local x, y = math.cos(sAng) * radius, math.sin(sAng) * radius
+        sp:ClearAllPoints()
+        if PD.GuardedAnchor then PD.GuardedAnchor("radar locator", sp, "SetPoint", "CENTER", f, "CENTER", x, y)
+        else sp:SetPoint("CENTER", f, "CENTER", x, y) end
+        sp:SetRotation(sAng - PI / 2)
+        sp:SetVertexColor(0.75, 0.35, 1, sAlpha)
+        sp:Show()
+        LOC.stealthDrawn = true
+    else
+        if sp then sp:Hide() end
+        LOC.stealthDrawn = false
+    end
+    local st = LOC.stealthInfo
+    local sText = sAlpha and PD.StealthRadarText and PD.StealthRadarText() or nil
+    if sText or st then
+        if not st then
+            st = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+            st:SetPoint("TOP", f, "BOTTOM", 0, -2)
+            LOC.stealthInfo = st
+        end
+        local key = sText and (sText:sub(1, 40) .. math.floor((sAlpha or 0) * 10)) or false
+        if LOC.stealthShown ~= key then        -- dirty flag: text changes about once a second
+            LOC.stealthShown = key
+            if sText then st:SetText("|cffcc66ff" .. sText .. "|r"); st:SetAlpha(0.4 + 0.6 * sAlpha); st:Show()
+            else st:SetText(""); st:Hide() end
+        end
+    end
+    local info = LOC.info       -- kept on the model, not as a frame field
+    if not info then
+        info = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+        info:SetPoint("BOTTOM", f, "BOTTOM", 0, 4)
+        LOC.info = info
+    end
+    local unk = LOC.unknown + ((PD.ring and PD.ring.unknown) or 0)   -- v4.7.5: + ring detections with no direction
+    if LOC.unknownShown ~= unk then
+        LOC.unknownShown = unk
+        if unk > 0 then
+            info:SetText("|cff888888" .. unk .. " direction unknown|r")
+            info:Show()
+        else
+            info:SetText("")
+            info:Hide()
+        end
+    end
+end
+
+function PD.LocatorClear()
+    for i = 1, #LOC.recs do local rec = LOC.recs[i]; if not rec.free then rec.free = true; LOC.byKey[rec.key] = nil end end
+    LOC.active, LOC.unknown = 0, 0
+    for i = 1, #LOC.pointers do LOC.pointers[i]:Hide() end
+    if PD.RingClearDraw then PD.RingClearDraw() end
+end
+
+function PD.LocatorStatus()
+    local w, s, l = 0, 0, 0
+    for i = 1, #LOC.recs do
+        local rec = LOC.recs[i]
+        if not rec.free and (rec.alpha or 0) > 0 then
+            if rec.src == "world" then w = w + 1 elseif rec.src == "screen" then s = s + 1 else l = l + 1 end
+        end
+    end
+    return "locator: " .. (LOC.active or 0) .. " pointer(s) (" .. w .. " world position, " .. s .. " nameplate, " .. l .. " last known), "
+        .. (LOC.unknown or 0) .. " direction unknown"
+end
+
+-- the locator needs the radar job while it has something (a target, someone on you, a fading bearing)
+function PD.LocatorBusy()
+    if HOV.active then return true end
+    if PD.StealthRadarActive and PD.StealthRadarActive() then return true end   -- v4.7.0 stealth radar
+    if (LOC.active or 0) > 0 or (LOC.unknown or 0) > 0 then return true end
+    if PD.RingBusy and PD.RingBusy() then return true end   -- v4.7.5
+    for i = 1, #LOC.recs do if not LOC.recs[i].free then return true end end
+    return PD.GetSetting("radarLocator") ~= false and LocLive(LOC_TOK_TARGET)
+end
+
 function PD.RadarRender()
     if PD.GetSetting("radarEnabled") == false and not R.test then
         if R.frame then R.frame:Hide() end
         R.lastShown = 0
+        if (LOC.active or 0) > 0 or (LOC.unknown or 0) > 0 then PD.LocatorClear() end
         return
     end
     local list = PD.RadarCollect()
+    local locN, locUnknown = PD.LocatorUpdate()
     local unlocked = not PD.GetSetting("radarLocked")
     local L = PD.live or R
     local testing = R.test and GetTime() < R.test.untilAt
     local onMeCount = testing and R.test.onMe or (L.onMeCount or 0)
-    if #list == 0 and not unlocked and onMeCount == 0 then
+    if #list == 0 and not unlocked and onMeCount == 0 and locN == 0 and locUnknown == 0 and not (HOV.active and HOV.angle)
+        and not (PD.StealthRadarActive and PD.StealthRadarActive()) then
         -- v4.4.1: the radar frame is built the first time there is something to show
         if R.frame and (R.frame:IsShown() or (R.lastShown or 0) > 0) then
             R.frame:Hide()
             for _, d in ipairs(R.dots) do d.tex:Hide(); d.mark:Hide(); d.entry = nil end
+            for i = 1, #LOC.pointers do LOC.pointers[i]:Hide() end
+            if PD.RingClearDraw then PD.RingClearDraw() end
+            if LOC.hoverPtr then LOC.hoverPtr:Hide() end
         end
         R.lastShown = 0
         return
     end
     local f = Frame()
     f:Show()
+    LocatorDraw(f)
     local t = GetTime()
     for i, e in ipairs(list) do
         local d = Dot(i)
@@ -416,16 +836,25 @@ function PD.RadarTick(_, job)
     local live = PD.live
     local enemies = live and ((live.lastEnemyCount or 0) > 0 or (live.plateCount or 0) > 0) or false
     local testing = R.test ~= nil
-    if R.frame or enemies or testing then
+    local loc = PD.LocatorBusy()
+    -- v4.7.0: no radar work while the UI is hidden (Alt-Z) or while the radar is hidden with nothing to show
+    local uiHidden = UIParent and UIParent.IsVisible and UIParent:IsVisible() == false
+    local shown = R.frame and R.frame:IsShown()
+    if uiHidden and not testing then
+        R.skippedHidden = (R.skippedHidden or 0) + 1
+    elseif shown or enemies or testing or loc or (R.lastShown or 0) > 0 then
+        R.renders = (R.renders or 0) + 1
         local ok, err = pcall(PD.RadarRender)
         if not ok and PD.RecordAddonError then pcall(PD.RecordAddonError, "radar", tostring(err)) end
+    else
+        R.skippedHidden = (R.skippedHidden or 0) + 1
     end
     local onMe = live and (live.onMeCount or 0) > 0
-    if arrows == 0 and not testing and not enemies and not onMe and (R.lastShown or 0) == 0
+    if arrows == 0 and not testing and not enemies and not onMe and not loc and (R.lastShown or 0) == 0
         and not (R.frame and R.frame:IsShown()) then
         return PD.DRIVER_SLEEP
     end
-    local want = (arrows > 0 or onMe or (InCombatLockdown and InCombatLockdown())) and 0.1 or TICK
+    local want = (arrows > 0 or onMe or (LOC.active or 0) > 0 or ((PD.ring and PD.ring.active) or 0) > 0 or (InCombatLockdown and InCombatLockdown())) and 0.1 or TICK
     if job.interval ~= want then job:SetInterval(want) end
 end
 if R.ticker and R.ticker.Cancel then R.ticker:Cancel() end
@@ -475,6 +904,15 @@ PD.RegisterCommand("radar", function(args)
     elseif sub == "test" then
         PD.RadarTest(10)
         PD.Reply("Radar demo: 3 dots and an ON YOU list for 10 s.")
+    elseif sub == "locator" then
+        if args[3] == "on" or args[3] == "off" then
+            PD.SetSetting("radarLocator", args[3] == "on")
+            if args[3] == "off" then PD.LocatorClear() end
+            PD.RadarRefresh()
+        end
+        PD.Reply("Radar locator (rim pointers: red = targeting you, gold = your target, orange = both; faded = last known; "
+            .. "\"direction unknown\" = no bearing): " .. (PD.GetSetting("radarLocator") == false and "OFF" or "ON")
+            .. " | " .. PD.LocatorStatus())
     elseif sub == "arrows" and (args[3] == "on" or args[3] == "off") then
         PD.SetSetting("offscreenArrows", args[3] == "on")
         PD.Reply("Off-screen arrows " .. string.upper(args[3]) .. ".")
@@ -485,10 +923,11 @@ PD.RegisterCommand("radar", function(args)
             PD.RadarRefresh()
             PD.Reply("Radar " .. ((not en) and "ON" or "OFF") .. ". (/pd radar on|off|lock|unlock|scale 50-200|reset|test|arrows on|off)")
         else
-            PD.Reply("Usage: /pd radar on|off|lock|unlock|scale 50-200|reset|test|arrows on|off")
+            PD.Reply("Usage: /pd radar on|off|lock|unlock|scale 50-200|reset|test|arrows on|off|locator [on|off]")
         end
     end
-end, { "  /pd radar [on|off|lock|unlock|scale N|reset|test|arrows on|off] - Enemy radar (screen-position approximation)" })
+end, { "  /pd radar [on|off|lock|unlock|scale N|reset|test|arrows on|off] - Enemy radar (screen-position approximation)",
+  "  /pd radar locator [on|off] - rim pointers to enemies targeting you and to your target" })
 
 -- v4.3.7: load marker (last line; missing in /pd selftest = this file stopped with an error)
 do local pd = _G.PlayerDetector; if pd and pd.MarkFileLoaded then pd.MarkFileLoaded("Radar.lua") end end
